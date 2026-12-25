@@ -327,6 +327,13 @@ class MockCollection:
             return type('DeleteResult', (object,), {'deleted_count': 1})()
         return type('DeleteResult', (object,), {'deleted_count': 0})()
 
+    def find_one_and_delete(self, filter):
+        doc = self.find_one(filter)
+        if not doc:
+            return None
+        self.documents.pop(doc["_id"], None)
+        return doc
+
     def delete_many(self, filter):
         to_delete = []
         for doc in self.documents.values():
@@ -392,6 +399,14 @@ def get_db():
 
 @app.on_event("startup")
 def startup():
+    # Rate limiting is shared across workers and instances. Do not silently fall back.
+    redis_client = Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=3, socket_timeout=3)
+    try:
+        redis_client.ping()
+    except RedisError as exc:
+        raise RuntimeError("Redis is required for authentication rate limiting. Check REDIS_URL.") from exc
+    app.state.redis = redis_client
+
     try:
         client = MongoClient(
             MONGO_URI,
@@ -413,9 +428,6 @@ def startup():
         db["password_resets"].create_index([("token_hash", ASCENDING)], unique=True)
         db["password_resets"].create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
 
-        redis_client = Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=3, socket_timeout=3)
-        redis_client.ping()
-        app.state.redis = redis_client
         app.state.db = db
         app.state.db_is_mock = False
         logger.info("Connected to MongoDB Atlas  db=%s", DB_NAME)

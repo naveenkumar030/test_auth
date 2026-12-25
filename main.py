@@ -3,7 +3,7 @@ FastAPI backend for Login / Register UI
 MongoDB Atlas · JWT Auth · bcrypt hashing · rate limiting · input validation
 """
 
-from fastapi import FastAPI, HTTPException, Depends, Request, Response, status, Query
+from fastapi import FastAPI, HTTPException, Depends, Request, Response, BackgroundTasks, status, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import JSONResponse, FileResponse
@@ -74,7 +74,13 @@ REFRESH_COOKIE_NAME = "refresh_token"
 CSRF_COOKIE_NAME = "csrf_token"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
 COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "strict").lower()
+if COOKIE_SAMESITE not in {"strict", "lax", "none"}:
+    raise RuntimeError("COOKIE_SAMESITE must be strict, lax, or none.")
+if COOKIE_SAMESITE == "none" and not COOKIE_SECURE:
+    raise RuntimeError("SameSite=None cookies require COOKIE_SECURE=true.")
 FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "http://localhost:8000").rstrip("/")
+if not FRONTEND_BASE_URL.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+    raise RuntimeError("FRONTEND_BASE_URL must use HTTPS outside local development.")
 PASSWORD_RESET_EXPIRE_MINUTES = int(os.getenv("PASSWORD_RESET_EXPIRE_MINUTES", "30"))
 
 # ─────────────────────────────────────────────
@@ -135,9 +141,9 @@ def send_otp_email(to_email: str, fullname: str, otp: str):
         with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=10) as server:
             server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
             server.sendmail(GMAIL_ADDRESS, to_email, msg.as_string())
-        logger.info("OTP email sent to %s", to_email)
+        logger.info("OTP email dispatched")
     except Exception as exc:
-        logger.error("Failed to send OTP email to %s: %s", to_email, exc)
+        logger.error("OTP email delivery failed (%s)", type(exc).__name__)
         if getattr(app.state, "db_is_mock", False):
             logger.warning("SMTP failed, but mock database fallback is active — ignoring SMTP error.")
         else:
@@ -151,14 +157,14 @@ def send_password_reset_email(to_email: str, fullname: str, reset_token: str) ->
     if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
         logger.warning("Password reset email is not configured")
         return
-    reset_url = f"{FRONTEND_BASE_URL}/login.html?reset_token={reset_token}"
+    reset_url = f"{FRONTEND_BASE_URL}/login.html#reset_token={reset_token}"
     safe_name = html_escape(fullname)
     msg = MIMEMultipart("alternative")
     msg["Subject"] = "Reset your password"
     msg["From"] = GMAIL_ADDRESS
     msg["To"] = to_email
     msg.attach(MIMEText(
-        f"Hi {fullname},\\n\\nUse this link within {PASSWORD_RESET_EXPIRE_MINUTES} minutes to reset your password:\\n{reset_url}\\n\\nIf you did not request this, ignore this email.",
+        f"Hi {fullname},\n\nUse this link within {PASSWORD_RESET_EXPIRE_MINUTES} minutes to reset your password:\n{reset_url}\n\nIf you did not request this, ignore this email.",
         "plain",
     ))
     msg.attach(MIMEText(
@@ -179,7 +185,30 @@ app = FastAPI(
     version="1.0.0",
 )
 
-ALLOWED_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000").split(",") if origin.strip()]
+ALLOWED_ORIGINS = [origin.strip().rstrip("/") for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000").split(",") if origin.strip()]
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
+        "form-action 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; "
+        "connect-src 'self'; upgrade-insecure-requests"
+    )
+    if request.url.scheme == "https" or COOKIE_SECURE:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 app.add_middleware(
     CORSMiddleware,
@@ -433,9 +462,9 @@ def startup():
         logger.info("Connected to MongoDB Atlas  db=%s", DB_NAME)
     except Exception as exc:
         if os.getenv("ALLOW_MOCK_DB", "false").lower() != "true":
-            logger.exception("MongoDB connection failed; refusing to start without persistent storage")
+            logger.error("MongoDB connection failed (%s); refusing to start without persistent storage", type(exc).__name__)
             raise RuntimeError("MongoDB is unavailable. Configure MONGO_URI or explicitly set ALLOW_MOCK_DB=true for local-only development.") from exc
-        logger.warning("MongoDB connection failed; using explicitly enabled in-memory development database: %s", exc)
+        logger.warning("MongoDB connection failed (%s); using explicitly enabled in-memory development database", type(exc).__name__)
         app.state.db = MockDatabase()
         app.state.db_is_mock = True
 
@@ -485,10 +514,22 @@ def rate_check(key: str):
     try:
         count = int(redis_client.eval(script, 1, redis_key, RATE_LIMIT_WINDOW))
     except RedisError:
-        logger.exception("Redis rate limiter unavailable")
+        logger.error("Redis rate limiter unavailable")
         raise HTTPException(status_code=503, detail="Rate limiting service is temporarily unavailable")
     if count > RATE_LIMIT_MAX:
         raise HTTPException(status_code=429, detail="Too many requests. Please wait and try again.")
+
+def redis_set_once(key: str, ttl_seconds: int) -> bool:
+    """Atomically acquire a short-lived Redis cooldown without exposing identifiers."""
+    redis_client = getattr(app.state, "redis", None)
+    if redis_client is None:
+        raise HTTPException(status_code=503, detail="Rate limiting service is unavailable")
+    redis_key = "auth-once:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+    try:
+        return bool(redis_client.set(redis_key, "1", nx=True, ex=ttl_seconds))
+    except RedisError:
+        logger.error("Redis cooldown service unavailable")
+        raise HTTPException(status_code=503, detail="Rate limiting service is temporarily unavailable")
 
 
 def set_refresh_cookie(response: Response, refresh_token: str) -> str:
@@ -674,158 +715,140 @@ def health(db=Depends(get_db)):
 
 
 # ── Register ──────────────────────────────────
-@app.post("/api/register", status_code=201, tags=["auth"])
-def register(payload: RegisterRequest, request: Request, db=Depends(get_db)):
+@app.post("/api/register", status_code=202, tags=["auth"])
+def register(payload: RegisterRequest, request: Request, background_tasks: BackgroundTasks, db=Depends(get_db)):
     client_ip = request.client.host
     rate_check(f"register:{client_ip}")
 
-    email    = payload.email.lower().strip()
-    fullname = payload.fullname.strip()
+    email = payload.email.lower().strip()
     rate_check(f"register-email:{email}")
-
     existing = db[USERS_COL].find_one({"email": email})
-    if existing and existing.get("is_verified"):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="An account with this email already exists",
-        )
 
-    from bson import ObjectId
+    # Never let a second registration overwrite a pending account's password,
+    # name, or verification code. All account states receive the same response.
+    if not existing:
+        from bson import ObjectId
 
-    otp = generate_otp()
-    otp_doc = {
-        "otp_hash":    hash_otp(otp),
-        "expires_at":  datetime.now(timezone.utc) + timedelta(minutes=OTP_EXPIRE_MINUTES),
-        "attempts":    0,
-        "last_sent_at": datetime.now(timezone.utc),
-    }
-
-    if existing and not existing.get("is_verified"):
-        # Re-registering before verifying: overwrite the pending signup
-        # with the new details + a fresh code instead of erroring out.
-        user_id = existing["_id"]
-        db[USERS_COL].update_one(
-            {"_id": user_id},
-            {"$set": {
-                "fullname":      fullname,
-                "password_hash": hash_password(payload.password),
-                "otp":           otp_doc,
-                "updated_at":    datetime.now(timezone.utc),
-            }},
-        )
-    else:
+        now = datetime.now(timezone.utc)
+        otp = generate_otp()
         user_id = str(ObjectId())
         user_doc = {
-            "_id":           user_id,
-            "fullname":      fullname,
-            "email":         email,
+            "_id": user_id,
+            "fullname": payload.fullname.strip(),
+            "email": email,
             "password_hash": hash_password(payload.password),
-            "is_active":     True,
-            "is_verified":   False,
-            "is_admin":      False,
+            "is_active": True,
+            "is_verified": False,
+            "is_admin": False,
             "token_version": 0,
-            "otp":           otp_doc,
-            "created_at":    datetime.now(timezone.utc),
-            "updated_at":    datetime.now(timezone.utc),
-            "last_login":    None,
-            "login_count":   0,
+            "otp": {
+                "otp_hash": hash_otp(otp),
+                "expires_at": now + timedelta(minutes=OTP_EXPIRE_MINUTES),
+                "attempts": 0,
+                "last_sent_at": now,
+            },
+            "created_at": now,
+            "updated_at": now,
+            "last_login": None,
+            "login_count": 0,
         }
         try:
             db[USERS_COL].insert_one(user_doc)
+            redis_set_once(f"otp-resend:{email}", OTP_RESEND_COOLDOWN)
+            background_tasks.add_task(send_otp_email, email, payload.fullname.strip(), otp)
         except DuplicateKeyError:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account with this email already exists",
-            )
+            # A concurrent registration won the unique-email race. Do not reveal it.
+            pass
 
-    send_otp_email(email, fullname, otp)
-
-    logger.info("New user pending verification: %s  id=%s", email, user_id)
+    logger.info("Registration request processed")
     return {
-        "message": "Account created. Please check your email for a verification code.",        "email":   email,
+        "message": "If this address can be registered, verification instructions will be sent."
     }
 
 
-# ── Verify email OTP ──────────────────────────
 @app.post("/api/verify-otp", tags=["auth"])
 def verify_otp(payload: VerifyOtpRequest, request: Request, db=Depends(get_db)):
-    client_ip = request.client.host
-    rate_check(f"verify-otp:{client_ip}")
-
+    rate_check(f"verify-otp:{request.client.host}")
     email = payload.email.lower().strip()
     rate_check(f"verify-email:{email}")
     user = db[USERS_COL].find_one({"email": email})
+    now = datetime.now(timezone.utc)
 
-    if not user:
-        raise HTTPException(status_code=404, detail="No pending registration found for this email")
-    if user.get("is_verified"):
-        raise HTTPException(status_code=400, detail="Email is already verified")
+    # Identical response for unknown, already-verified, expired, locked, and wrong codes.
+    invalid = HTTPException(status_code=400, detail="Invalid or expired verification code.")
+    if not user or user.get("is_verified"):
+        raise invalid
+    otp_doc = user.get("otp") or {}
+    expires_at = otp_doc.get("expires_at")
+    if not expires_at:
+        raise invalid
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= now or otp_doc.get("attempts", 0) >= OTP_MAX_ATTEMPTS:
+        raise invalid
 
-    otp_doc = user.get("otp")
-    if not otp_doc:
-        raise HTTPException(status_code=400, detail="No verification code found. Please request a new one")
+    supplied_hash = hash_otp(payload.otp)
+    if not hmac.compare_digest(supplied_hash, otp_doc.get("otp_hash", "")):
+        # MongoDB's conditional increment makes the attempt ceiling safe under concurrency.
+        db[USERS_COL].update_one(
+            {
+                "_id": user["_id"],
+                "is_verified": False,
+                "otp.otp_hash": otp_doc.get("otp_hash"),
+                "otp.expires_at": {"$gt": now},
+                "otp.attempts": {"$lt": OTP_MAX_ATTEMPTS},
+            },
+            {"$inc": {"otp.attempts": 1}},
+        )
+        raise invalid
 
-    if datetime.now(timezone.utc) > otp_doc["expires_at"].replace(tzinfo=timezone.utc):
-        raise HTTPException(status_code=400, detail="This code has expired. Please request a new one")
-
-    if otp_doc.get("attempts", 0) >= OTP_MAX_ATTEMPTS:
-        raise HTTPException(status_code=429, detail="Too many incorrect attempts. Please request a new code")
-
-    if not hmac.compare_digest(hash_otp(payload.otp), otp_doc["otp_hash"]):
-        db[USERS_COL].update_one({"_id": user["_id"]}, {"$inc": {"otp.attempts": 1}})
-        raise HTTPException(status_code=400, detail="Incorrect code")
-
-    db[USERS_COL].update_one(
-        {"_id": user["_id"]},
-        {"$set": {"is_verified": True, "updated_at": datetime.now(timezone.utc)},
-         "$unset": {"otp": ""}},
+    verified = db[USERS_COL].update_one(
+        {
+            "_id": user["_id"],
+            "is_verified": False,
+            "otp.otp_hash": supplied_hash,
+            "otp.expires_at": {"$gt": now},
+            "otp.attempts": {"$lt": OTP_MAX_ATTEMPTS},
+        },
+        {
+            "$set": {"is_verified": True, "updated_at": now},
+            "$unset": {"otp": ""},
+        },
     )
-    logger.info("Email verified: %s", email)
+    if verified.modified_count != 1:
+        raise invalid
+
+    logger.info("Email verification completed")
     return {"message": "Email verified successfully. You can now sign in."}
 
 
-# ── Resend OTP ─────────────────────────────────
 @app.post("/api/resend-otp", tags=["auth"])
-def resend_otp(payload: ResendOtpRequest, request: Request, db=Depends(get_db)):
-    client_ip = request.client.host
-    rate_check(f"resend-otp:{client_ip}")
-
+def resend_otp(payload: ResendOtpRequest, request: Request, background_tasks: BackgroundTasks, db=Depends(get_db)):
     email = payload.email.lower().strip()
+    rate_check(f"resend-otp:{request.client.host}")
     rate_check(f"resend-email:{email}")
+
+    # Acquire cooldown atomically, even for unknown addresses, to reduce enumeration timing.
+    cooldown_acquired = redis_set_once(f"otp-resend:{email}", OTP_RESEND_COOLDOWN)
     user = db[USERS_COL].find_one({"email": email})
+    if cooldown_acquired and user and not user.get("is_verified") and user.get("is_active", True):
+        otp = generate_otp()
+        now = datetime.now(timezone.utc)
+        changed = db[USERS_COL].update_one(
+            {"_id": user["_id"], "is_verified": False},
+            {"$set": {"otp": {
+                "otp_hash": hash_otp(otp),
+                "expires_at": now + timedelta(minutes=OTP_EXPIRE_MINUTES),
+                "attempts": 0,
+                "last_sent_at": now,
+            }}},
+        )
+        if changed.modified_count == 1:
+            background_tasks.add_task(send_otp_email, email, user.get("fullname", "there"), otp)
 
-    if not user:
-        raise HTTPException(status_code=404, detail="No pending registration found for this email")
-    if user.get("is_verified"):
-        raise HTTPException(status_code=400, detail="Email is already verified")
-
-    otp_doc = user.get("otp") or {}
-    last_sent = otp_doc.get("last_sent_at")
-    if last_sent:
-        last_sent = last_sent.replace(tzinfo=timezone.utc)
-        elapsed = (datetime.now(timezone.utc) - last_sent).total_seconds()
-        if elapsed < OTP_RESEND_COOLDOWN:
-            raise HTTPException(
-                status_code=429,
-                detail=f"Please wait {int(OTP_RESEND_COOLDOWN - elapsed)}s before requesting another code",
-            )
-
-    otp = generate_otp()
-    db[USERS_COL].update_one(
-        {"_id": user["_id"]},
-        {"$set": {"otp": {
-            "otp_hash":     hash_otp(otp),
-            "expires_at":   datetime.now(timezone.utc) + timedelta(minutes=OTP_EXPIRE_MINUTES),
-            "attempts":     0,
-            "last_sent_at": datetime.now(timezone.utc),
-        }}},
-    )
-    send_otp_email(email, user["fullname"], otp)
-    logger.info("OTP resent: %s", email)
-    return {"message": "A new verification code has been sent."}
+    return {"message": "If a pending registration exists, a verification code will be sent when available."}
 
 
-# ── Login ─────────────────────────────────────
 @app.post("/api/login", tags=["auth"])
 def login(payload: LoginRequest, request: Request, response: Response, db=Depends(get_db)):
     validate_request_origin(request)
@@ -865,7 +888,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db=Depend
         {"$set": {"last_login": now}, "$inc": {"login_count": 1}},
     )
     set_refresh_cookie(response, refresh_token)
-    logger.info("Login OK: %s ip=%s", user.get("email"), client_ip)
+    logger.info("Login succeeded")
     return {
         "access_token": access_token,
         "token_type": "bearer",
@@ -932,12 +955,12 @@ def logout(request: Request, response: Response, current_user=Depends(get_curren
             "user_id": str(current_user["_id"]),
         })
     clear_auth_cookies(response)
-    logger.info("User logged out: %s", current_user.get("email"))
+    logger.info("User logged out")
     return {"message": "Logged out successfully"}
 
 
 @app.post("/api/password/forgot", tags=["auth"])
-def request_password_reset(payload: PasswordResetRequest, request: Request, db=Depends(get_db)):
+def request_password_reset(payload: PasswordResetRequest, request: Request, background_tasks: BackgroundTasks, db=Depends(get_db)):
     client_ip = request.client.host
     email = payload.email.lower().strip()
     rate_check(f"password-reset-ip:{client_ip}")
@@ -954,7 +977,7 @@ def request_password_reset(payload: PasswordResetRequest, request: Request, db=D
             "expires_at": now + timedelta(minutes=PASSWORD_RESET_EXPIRE_MINUTES),
         })
         try:
-            send_password_reset_email(email, user.get("fullname", "there"), reset_token)
+            background_tasks.add_task(send_password_reset_email, email, user.get("fullname", "there"), reset_token)
         except Exception:
             logger.exception("Password reset email delivery failed")
     return {"message": "If an account exists for that email, a password reset link will be sent."}
@@ -965,13 +988,11 @@ def confirm_password_reset(payload: PasswordResetConfirm, request: Request, resp
     rate_check(f"password-reset-confirm:{request.client.host}")
     if len(payload.token) < 32 or len(payload.token) > 256:
         raise HTTPException(status_code=400, detail="Invalid or expired reset link")
-    reset_doc = db["password_resets"].find_one_and_delete({"token_hash": hash_token(payload.token)})
+    reset_doc = db["password_resets"].find_one_and_delete({
+        "token_hash": hash_token(payload.token),
+        "expires_at": {"$gt": datetime.now(timezone.utc)},
+    })
     if not reset_doc:
-        raise HTTPException(status_code=400, detail="Invalid or expired reset link")
-    expires_at = reset_doc["expires_at"]
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=400, detail="Invalid or expired reset link")
     user_id = reset_doc["user_id"]
     updated = db[USERS_COL].update_one(
@@ -982,6 +1003,7 @@ def confirm_password_reset(payload: PasswordResetConfirm, request: Request, resp
     if updated.modified_count != 1:
         raise HTTPException(status_code=400, detail="Invalid or expired reset link")
     db[SESSIONS_COL].delete_many({"user_id": user_id})
+    db["password_resets"].delete_many({"user_id": user_id})
     clear_auth_cookies(response)
     return {"message": "Password reset successfully. Please sign in again."}
 
@@ -1020,7 +1042,7 @@ def change_password(
     )
     # Revoke all sessions and invalidate already-issued access tokens
     db[SESSIONS_COL].delete_many({"user_id": str(current_user["_id"])})
-    logger.info("Password changed: %s", current_user.get("email"))
+    logger.info("Password changed")
     return {"message": "Password updated. Please log in again."}
 
 
@@ -1035,17 +1057,31 @@ def list_users(
     if not current_user.get("is_admin", False):
         raise HTTPException(status_code=403, detail="Admin privileges required")
 
-    users = list(
+    # Explicit response allowlist: never serialize MongoDB user documents directly.
+    cursor = (
         db[USERS_COL]
-        .find({}, {"password_hash": 0})
+        .find({}, {
+            "_id": 1, "fullname": 1, "email": 1, "is_active": 1,
+            "is_verified": 1, "created_at": 1, "last_login": 1, "login_count": 1,
+        })
         .sort("created_at", -1)
         .skip(skip)
         .limit(limit)
     )
-    for u in users:
-        u["_id"] = str(u["_id"])
+    safe_users = []
+    for user in cursor:
+        safe_users.append({
+            "id": str(user["_id"]),
+            "fullname": user.get("fullname"),
+            "email": user.get("email"),
+            "is_active": user.get("is_active", True),
+            "is_verified": user.get("is_verified", False),
+            "created_at": user.get("created_at"),
+            "last_login": user.get("last_login"),
+            "login_count": user.get("login_count", 0),
+        })
     total = db[USERS_COL].count_documents({})
-    return {"total": total, "users": users}
+    return {"total": total, "users": safe_users}
 
 
 # ─────────────────────────────────────────────
@@ -1053,7 +1089,8 @@ def list_users(
 # ─────────────────────────────────────────────
 @app.exception_handler(Exception)
 async def generic_exception_handler(request: Request, exc: Exception):
-    logger.error("Unhandled exception: %s", exc, exc_info=True)
+    # Avoid logging request data, credentials, connection strings, or reset tokens.
+    logger.error("Unhandled exception (%s)", type(exc).__name__)
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error"},

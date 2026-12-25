@@ -501,14 +501,14 @@ def set_refresh_cookie(response: Response, refresh_token: str) -> str:
     response.set_cookie(
         key=CSRF_COOKIE_NAME, value=csrf_token,
         max_age=REFRESH_EXPIRE * 24 * 60 * 60, httponly=False,
-        secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/api",
+        secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/",
     )
     return csrf_token
 
 
 def clear_auth_cookies(response: Response) -> None:
     response.delete_cookie(REFRESH_COOKIE_NAME, path="/api", secure=COOKIE_SECURE, httponly=True, samesite=COOKIE_SAMESITE)
-    response.delete_cookie(CSRF_COOKIE_NAME, path="/api", secure=COOKIE_SECURE, httponly=False, samesite=COOKIE_SAMESITE)
+    response.delete_cookie(CSRF_COOKIE_NAME, path="/", secure=COOKIE_SECURE, httponly=False, samesite=COOKIE_SAMESITE)
 
 
 def validate_csrf(request: Request) -> None:

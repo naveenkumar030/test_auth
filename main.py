@@ -1326,7 +1326,7 @@ def verify_otp(payload: VerifyOtpRequest, request: Request, db=Depends(get_db)):
     if otp_doc.get("attempts", 0) >= OTP_MAX_ATTEMPTS:
         raise HTTPException(status_code=429, detail="Too many incorrect attempts. Please request a new code")
 
-    if hash_otp(payload.otp) != otp_doc["otp_hash"]:
+    if not hmac.compare_digest(hash_otp(payload.otp), otp_doc["otp_hash"]):
         db[USERS_COL].update_one({"_id": user["_id"]}, {"$inc": {"otp.attempts": 1}})
         raise HTTPException(status_code=400, detail="Incorrect code")
 

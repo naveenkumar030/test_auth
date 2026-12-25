@@ -6,7 +6,8 @@ MongoDB Atlas · JWT Auth · bcrypt hashing · rate limiting · input validation
 from fastapi import FastAPI, HTTPException, Depends, Request, Response, BackgroundTasks, status, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, HTMLResponse
+from pathlib import Path
 
 from pydantic import BaseModel, EmailStr, field_validator
 from pymongo import MongoClient, ASCENDING
@@ -203,16 +204,17 @@ ALLOWED_ORIGINS = [origin.strip().rstrip("/") for origin in os.getenv("ALLOWED_O
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    request.state.csp_nonce = secrets.token_urlsafe(18)
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
-    response.headers.setdefault(
-        "Content-Security-Policy",
+    nonce = getattr(request.state, "csp_nonce", "")
+    response.headers["Content-Security-Policy"] = (
         "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
-        "form-action 'self'; script-src 'self' 'unsafe-inline'; "
+        "form-action 'self'; script-src 'self' 'nonce-" + nonce + "'; script-src-attr 'none'; "
         "style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; "
         "connect-src 'self'; upgrade-insecure-requests"
@@ -440,6 +442,20 @@ class MockDatabase:
 def get_db():
     return app.state.db
 
+
+def render_html_page(filename: str, request: Request) -> HTMLResponse:
+    nonce = request.state.csp_nonce
+    html = Path(filename).read_text(encoding="utf-8")
+    # Nonce only executable inline scripts; same-origin external scripts use 'self'.
+    html = re.sub(
+        r"<script(?![^>]*\\bsrc=)([^>]*)>",
+        lambda match: f'<script nonce="{nonce}"{match.group(1)}>',
+        html,
+        flags=re.IGNORECASE,
+    )
+    return HTMLResponse(content=html)
+
+
 @app.on_event("startup")
 def startup():
     # Rate limiting is shared across workers and instances. Do not silently fall back.
@@ -454,7 +470,7 @@ def startup():
         client = MongoClient(
             MONGO_URI,
             serverSelectionTimeoutMS=2000,
-            tls=MONGO_URI.startswith("mongodb+srv://"),
+            tls=os.getenv("MONGO_TLS", "true").lower() == "true",
             tlsAllowInvalidCertificates=False,
         )
         client.admin.command("ping")          # verify connection
@@ -698,16 +714,16 @@ class ChangePasswordRequest(BaseModel):
 # ─────────────────────────────────────────────
 
 @app.get("/", tags=["frontend"])
-def root():
-    return FileResponse("login.html")
+def root(request: Request):
+    return render_html_page("login.html", request)
 
 @app.get("/login.html", tags=["frontend"])
-def login_page():
-    return FileResponse("login.html")
+def login_page(request: Request):
+    return render_html_page("login.html", request)
 
 @app.get("/register.html", tags=["frontend"])
-def register_page():
-    return FileResponse("register.html")
+def register_page(request: Request):
+    return render_html_page("register.html", request)
 
 @app.get("/app.js", tags=["frontend"])
 def get_js():
@@ -895,7 +911,6 @@ def login(payload: LoginRequest, request: Request, response: Response, db=Depend
     db[SESSIONS_COL].insert_one({
         "user_id": user_id, "token_hash": hash_token(refresh_token),
         "created_at": now, "expires_at": now + timedelta(days=REFRESH_EXPIRE),
-        "ip": client_ip,
     })
     db[USERS_COL].update_one(
         {"_id": user_id},
@@ -953,7 +968,6 @@ def refresh_access_token(request: Request, response: Response, db=Depends(get_db
     db[SESSIONS_COL].insert_one({
         "user_id": user_id, "token_hash": hash_token(new_refresh),
         "created_at": now, "expires_at": now + timedelta(days=REFRESH_EXPIRE),
-        "ip": session.get("ip"),
     })
     set_refresh_cookie(response, new_refresh)
     return {"access_token": new_access, "token_type": "bearer", "expires_in": ACCESS_EXPIRE * 60}

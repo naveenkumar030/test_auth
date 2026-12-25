@@ -3,7 +3,7 @@ FastAPI backend for Login / Register UI
 MongoDB Atlas · JWT Auth · bcrypt hashing · rate limiting · input validation
 """
 
-from fastapi import FastAPI, HTTPException, Depends, Request, status
+from fastapi import FastAPI, HTTPException, Depends, Request, status, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import JSONResponse, FileResponse
@@ -57,6 +57,8 @@ if not SECRET_KEY:
     raise RuntimeError(
         "JWT_SECRET environment variable is not set. Add it to your .env file."
     )
+if len(SECRET_KEY.encode("utf-8")) < 32:
+    raise RuntimeError("JWT_SECRET must contain at least 32 bytes. Generate a new random secret.")
 ALGORITHM      = "HS256"
 ACCESS_EXPIRE  = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60))    # 1 hour
 REFRESH_EXPIRE = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS",   7))     # 7 days
@@ -480,7 +482,7 @@ class RegisterRequest(BaseModel):
     @field_validator("password")
     @classmethod
     def password_strength(cls, v: str) -> str:
-        if not PASSWORD_PATTERN.match(v):
+        if len(v.encode("utf-8")) > 72 or not PASSWORD_PATTERN.match(v):
             raise ValueError(
                 "Password must be 8-72 characters and include "
                 "uppercase, lowercase, a digit, and a special character"
@@ -526,7 +528,7 @@ class ChangePasswordRequest(BaseModel):
     @field_validator("new_password")
     @classmethod
     def new_pass_strength(cls, v: str) -> str:
-        if not PASSWORD_PATTERN.match(v):
+        if len(v.encode("utf-8")) > 72 or not PASSWORD_PATTERN.match(v):
             raise ValueError(
                 "New password must be 8-72 characters and include "
                 "uppercase, lowercase, a digit, and a special character"

@@ -365,7 +365,7 @@ def startup():
         client = MongoClient(
             MONGO_URI,
             serverSelectionTimeoutMS=2000,
-            tls=True,
+            tls=MONGO_URI.startswith("mongodb+srv://"),
             tlsAllowInvalidCertificates=False,
         )
         client.admin.command("ping")          # verify connection
@@ -460,6 +460,8 @@ async def get_current_user(
     user = db[USERS_COL].find_one({"_id": user_id}, {"password_hash": 0})
     if not user or not user.get("is_active", True):
         raise HTTPException(status_code=401, detail="User not found or inactive")
+    if payload.get("ver", 0) != user.get("token_version", 0):
+        raise HTTPException(status_code=401, detail="Session has been revoked")
     return user
 
 
@@ -625,6 +627,7 @@ def register(payload: RegisterRequest, request: Request, db=Depends(get_db)):
             "is_active":     True,
             "is_verified":   False,
             "is_admin":      False,
+            "token_version": 0,
             "otp":           otp_doc,
             "created_at":    datetime.now(timezone.utc),
             "updated_at":    datetime.now(timezone.utc),
@@ -1413,11 +1416,11 @@ def login(payload: LoginRequest, request: Request, db=Depends(get_db)):
     user_id = str(user["_id"])
 
     access_token  = create_token(
-        {"sub": user_id, "type": "access"},
+        {"sub": user_id, "type": "access", "ver": user.get("token_version", 0)},
         timedelta(minutes=ACCESS_EXPIRE),
     )
     refresh_token = create_token(
-        {"sub": user_id, "type": "refresh"},
+        {"sub": user_id, "type": "refresh", "ver": user.get("token_version", 0)},
         timedelta(days=REFRESH_EXPIRE),
     )
 
@@ -1470,13 +1473,16 @@ def refresh_access_token(payload: RefreshRequest, db=Depends(get_db)):
     if not user or not user.get("is_active", True):
         db[SESSIONS_COL].delete_one({"token_hash": token_digest})
         raise HTTPException(status_code=401, detail="Account is unavailable")
+    if data.get("ver", 0) != user.get("token_version", 0):
+        db[SESSIONS_COL].delete_one({"token_hash": token_digest})
+        raise HTTPException(status_code=401, detail="Session has been revoked")
 
     # Atomically consume the old session; concurrent refresh attempts cannot both win.
     consumed = db[SESSIONS_COL].delete_one({"token_hash": token_digest})
     if consumed.deleted_count != 1:
         raise HTTPException(status_code=401, detail="Refresh token has already been used")
-    new_access = create_token({"sub": user_id, "type": "access"}, timedelta(minutes=ACCESS_EXPIRE))
-    new_refresh = create_token({"sub": user_id, "type": "refresh"}, timedelta(days=REFRESH_EXPIRE))
+    new_access = create_token({"sub": user_id, "type": "access", "ver": user.get("token_version", 0)}, timedelta(minutes=ACCESS_EXPIRE))
+    new_refresh = create_token({"sub": user_id, "type": "refresh", "ver": user.get("token_version", 0)}, timedelta(days=REFRESH_EXPIRE))
     now = datetime.now(timezone.utc)
     db[SESSIONS_COL].insert_one({
         "user_id": user_id,
@@ -1531,9 +1537,10 @@ def change_password(
         {"$set": {
             "password_hash": hash_password(payload.new_password),
             "updated_at":    datetime.now(timezone.utc),
-        }},
+        },
+         "$inc": {"token_version": 1}},
     )
-    # Revoke all sessions — force re-login
+    # Revoke all sessions and invalidate already-issued access tokens
     db[SESSIONS_COL].delete_many({"user_id": str(current_user["_id"])})
     logger.info("Password changed: %s", current_user.get("email"))
     return {"message": "Password updated. Please log in again."}

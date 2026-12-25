@@ -324,8 +324,7 @@
         });
 
         if (response.ok) {
-          const data = await response.json();
-          setTimeout(() => showOtpStep(data.email), 800);
+          setTimeout(() => showOtpStep(emailInput.value.trim()), 800);
           return true;
         } else {
           const errorData = await response.json();
@@ -345,8 +344,8 @@
 
   // If we arrived here from a "please verify" redirect off the login page,
   // skip straight to the OTP step and send a fresh code.
-  const urlParams = new URLSearchParams(window.location.search);
-  const verifyParam = urlParams.get('verify');
+  const verifyParam = new URLSearchParams(window.location.hash.slice(1)).get('verify');
+  if (verifyParam) history.replaceState(null, '', window.location.pathname);
   if (verifyParam) {
     showOtpStep(verifyParam);
     resendLink.click();

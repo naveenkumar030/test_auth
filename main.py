@@ -373,7 +373,7 @@ def startup():
         db[USERS_COL].create_index([("email", ASCENDING)], unique=True)
         db[USERS_COL].create_index([("username", ASCENDING)], unique=True, sparse=True)
         db[SESSIONS_COL].create_index([("user_id", ASCENDING)])
-        db[SESSIONS_COL].create_index([("token_hash", ASCENDING)], unique=True)
+        db[SESSIONS_COL].create_index([("token_hash", ASCENDING)], unique=True, sparse=True)
         db[SESSIONS_COL].create_index(
             [("expires_at", ASCENDING)], expireAfterSeconds=0  # TTL index — auto-deletes expired sessions
         )

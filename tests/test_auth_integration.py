@@ -22,6 +22,12 @@ class FakeRedis:
         self.counts[key] = self.counts.get(key, 0) + 1
         return self.counts[key]
 
+    def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.counts:
+            return None
+        self.counts[key] = value
+        return True
+
 
 @pytest.fixture
 def auth_client(monkeypatch):
@@ -52,7 +58,7 @@ def create_verified_user(client, captured, email="student@example.com"):
         "email": email,
         "password": "StrongPass1!",
     })
-    assert response.status_code == 201
+    assert response.status_code == 202
     verified = client.post("/api/verify-otp", json={"email": email, "otp": captured["otp"]})
     assert verified.status_code == 200
 
@@ -143,3 +149,94 @@ def test_redis_rate_limit_fails_closed_when_limit_is_exceeded(auth_client):
     with pytest.raises(HTTPException) as error:
         main.rate_check(key)
     assert error.value.status_code == 429
+
+
+def test_duplicate_pending_registration_cannot_replace_password_or_otp(auth_client):
+    client, captured, db = auth_client
+    first = client.post("/api/register", json={
+        "fullname": "Original Student",
+        "email": "pending@example.com",
+        "password": "OriginalPass1!",
+    })
+    assert first.status_code == 202
+    original_otp = captured["otp"]
+
+    duplicate = client.post("/api/register", json={
+        "fullname": "Attacker Name",
+        "email": "pending@example.com",
+        "password": "AttackerPass2!",
+    })
+    assert duplicate.status_code == 202
+    assert duplicate.json() == first.json()
+
+    user = db.users.find_one({"email": "pending@example.com"})
+    assert user["fullname"] == "Original Student"
+    assert main.verify_password("OriginalPass1!", user["password_hash"])
+    assert not main.verify_password("AttackerPass2!", user["password_hash"])
+    assert user["otp"]["otp_hash"] == main.hash_otp(original_otp)
+
+
+def test_admin_user_response_uses_safe_field_allowlist(auth_client):
+    client, captured, db = auth_client
+    db.users.insert_one({
+        "_id": "admin-id",
+        "fullname": "Admin",
+        "email": "admin@example.com",
+        "password_hash": main.hash_password("AdminPass1!"),
+        "is_active": True,
+        "is_verified": True,
+        "is_admin": True,
+        "token_version": 0,
+        "otp": {"otp_hash": "must-not-leak", "attempts": 3},
+        "created_at": main.datetime.now(main.timezone.utc),
+    })
+    db.users.insert_one({
+        "_id": "normal-id",
+        "fullname": "Normal User",
+        "email": "normal@example.com",
+        "password_hash": main.hash_password("NormalPass1!"),
+        "is_active": True,
+        "is_verified": False,
+        "is_admin": False,
+        "token_version": 0,
+        "otp": {"otp_hash": "private-otp-digest", "attempts": 2},
+        "created_at": main.datetime.now(main.timezone.utc),
+    })
+    login = client.post("/api/login", json={
+        "identifier": "admin@example.com", "password": "AdminPass1!",
+    })
+    assert login.status_code == 200
+    response = client.get("/api/admin/users", headers={
+        "Authorization": f"Bearer {login.json()['access_token']}",
+    })
+    assert response.status_code == 200
+    serialized = response.text
+    for forbidden in ["password_hash", "otp_hash", "private-otp-digest", "token_version", "is_admin"]:
+        assert forbidden not in serialized
+    assert "normal@example.com" in serialized
+
+
+def test_security_headers_and_api_no_store(auth_client):
+    client, _, _ = auth_client
+    response = client.get("/health")
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+
+
+def test_reset_email_uses_fragment_not_query_string(monkeypatch):
+    sent = {}
+    class FakeSMTP:
+        def __init__(self, *args, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def login(self, *args): pass
+        def sendmail(self, sender, recipient, message): sent["message"] = message
+
+    monkeypatch.setattr(main, "GMAIL_ADDRESS", "noreply@example.com")
+    monkeypatch.setattr(main, "GMAIL_APP_PASSWORD", "test-only-password")
+    monkeypatch.setattr(main.smtplib, "SMTP_SSL", FakeSMTP)
+    main.send_password_reset_email("student@example.com", "Student", "opaque-reset-token")
+    assert "#reset_token=opaque-reset-token" in sent["message"]
+    assert "?reset_token=" not in sent["message"]

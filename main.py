@@ -60,7 +60,7 @@ if not SECRET_KEY:
 if len(SECRET_KEY.encode("utf-8")) < 32:
     raise RuntimeError("JWT_SECRET must contain at least 32 bytes. Generate a new random secret.")
 ALGORITHM      = "HS256"
-ACCESS_EXPIRE  = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60))    # 1 hour
+ACCESS_EXPIRE  = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 15))    # 15 minutes
 REFRESH_EXPIRE = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS",   7))     # 7 days
 
 # Simple in-process rate limiter (swap for Redis in production)
@@ -497,7 +497,7 @@ class RegisterRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    identifier: str          # email OR username
+    identifier: str          # email address
     password: str
 
     @field_validator("identifier")

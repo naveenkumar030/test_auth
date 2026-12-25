@@ -115,24 +115,53 @@
   wirePasswordToggle(document.getElementById('togglePass'), passInput, document.getElementById('eyeIcon'));
   wireRipple(document.getElementById('loginBtn'));
 
+  function clearSession() {
+    sessionStorage.removeItem('access_token');
+    sessionStorage.removeItem('refresh_token');
+    localStorage.removeItem('access_token'); // clear tokens saved by older versions
+  }
+
+  async function refreshSession() {
+    const refreshToken = sessionStorage.getItem('refresh_token');
+    if (!refreshToken) return null;
+
+    const response = await fetch('/api/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: refreshToken })
+    });
+    if (!response.ok) return null;
+
+    const tokens = await response.json();
+    sessionStorage.setItem('access_token', tokens.access_token);
+    if (tokens.refresh_token) sessionStorage.setItem('refresh_token', tokens.refresh_token);
+    return tokens.access_token;
+  }
+
   async function checkAuth() {
-    const token = localStorage.getItem('access_token');
+    let token = sessionStorage.getItem('access_token');
     if (!token) {
       showLoginForm();
       return;
     }
 
     try {
-      const response = await fetch('/api/me', {
+      let response = await fetch('/api/me', {
         headers: { 'Authorization': 'Bearer ' + token }
       });
-      if (!response.ok) {
-        throw new Error('Unauthorized');
+      if (response.status === 401) {
+        token = await refreshSession();
+        if (token) {
+          response = await fetch('/api/me', {
+            headers: { 'Authorization': 'Bearer ' + token }
+          });
+        }
       }
+      if (!response || !response.ok) throw new Error('Unauthorized');
       const data = await response.json();
       showDashboard(data, token);
     } catch (e) {
-      localStorage.removeItem('access_token');
+      clearSession();
       showLoginForm();
     }
   }
@@ -171,9 +200,24 @@
     }
   }
 
-  document.getElementById('logoutBtn').addEventListener('click', () => {
-    localStorage.removeItem('access_token');
-    showLoginForm();
+  document.getElementById('logoutBtn').addEventListener('click', async () => {
+    const accessToken = sessionStorage.getItem('access_token');
+    const refreshToken = sessionStorage.getItem('refresh_token');
+    try {
+      if (accessToken && refreshToken) {
+        await fetch('/api/logout', {
+          method: 'POST',
+          headers: {
+            'Authorization': 'Bearer ' + accessToken,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ refresh_token: refreshToken })
+        });
+      }
+    } finally {
+      clearSession();
+      showLoginForm();
+    }
   });
 
   // Call on load
@@ -200,7 +244,8 @@
 
         if (response.ok) {
           const data = await response.json();
-          localStorage.setItem('access_token', data.access_token);
+          sessionStorage.setItem('access_token', data.access_token);
+          sessionStorage.setItem('refresh_token', data.refresh_token);
           checkAuth();
           return true;
         } else {

@@ -21,6 +21,7 @@ import re
 import time
 import secrets
 import hashlib
+import hmac
 import smtplib
 import logging
 from email.mime.text import MIMEText
@@ -83,9 +84,8 @@ def generate_otp() -> str:
     return f"{secrets.randbelow(10 ** OTP_LENGTH):0{OTP_LENGTH}d}"
 
 def hash_otp(otp: str) -> str:
-    # OTPs are short-lived and low-entropy, but we still avoid storing them
-    # in plaintext in case the DB is ever read by something untrusted.
-    return hashlib.sha256(otp.encode()).hexdigest()
+    # A keyed digest prevents database-only attackers from cheaply guessing a 6-digit OTP.
+    return hmac.new(SECRET_KEY.encode('utf-8'), otp.encode('utf-8'), hashlib.sha256).hexdigest()
 
 def send_otp_email(to_email: str, fullname: str, otp: str):
     if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
@@ -257,6 +257,20 @@ class MockCollection:
                 else:
                     actual_doc[k] = v
         
+        if "$unset" in update:
+            for k in update["$unset"]:
+                if "." in k:
+                    parts = k.split(".")
+                    temp = actual_doc
+                    for part in parts[:-1]:
+                        temp = temp.get(part, {})
+                        if not isinstance(temp, dict):
+                            break
+                    else:
+                        temp.pop(parts[-1], None)
+                else:
+                    actual_doc.pop(k, None)
+
         if "$inc" in update:
             for k, v in update["$inc"].items():
                 if "." in k:
@@ -792,8 +806,10 @@ def refresh_access_token(payload: RefreshRequest, db=Depends(get_db)):
         db[SESSIONS_COL].delete_one({"token_hash": token_digest})
         raise HTTPException(status_code=401, detail="Account is unavailable")
 
-    # Rotate refresh tokens so the previous token cannot be reused.
-    db[SESSIONS_COL].delete_one({"token_hash": token_digest})
+    # Atomically consume the old session; concurrent refresh attempts cannot both win.
+    consumed = db[SESSIONS_COL].delete_one({"token_hash": token_digest})
+    if consumed.deleted_count != 1:
+        raise HTTPException(status_code=401, detail="Refresh token has already been used")
     new_access = create_token({"sub": user_id, "type": "access"}, timedelta(minutes=ACCESS_EXPIRE))
     new_refresh = create_token({"sub": user_id, "type": "refresh"}, timedelta(days=REFRESH_EXPIRE))
     now = datetime.now(timezone.utc)

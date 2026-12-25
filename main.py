@@ -448,7 +448,7 @@ def render_html_page(filename: str, request: Request) -> HTMLResponse:
     html = Path(filename).read_text(encoding="utf-8")
     # Nonce only executable inline scripts; same-origin external scripts use 'self'.
     html = re.sub(
-        r"<script(?![^>]*\\bsrc=)([^>]*)>",
+        r"<script(?![^>]*\bsrc=)([^>]*)>",
         lambda match: f'<script nonce="{nonce}"{match.group(1)}>',
         html,
         flags=re.IGNORECASE,

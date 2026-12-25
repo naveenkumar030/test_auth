@@ -1,0 +1,28 @@
+name: Python tests
+
+on:
+  push:
+    branches: [main, security-hardening]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run security helper tests
+        env:
+          MONGO_URI: mongodb://localhost:27017/test_auth
+          JWT_SECRET: ci-only-secret-key-that-is-longer-than-thirty-two-bytes
+        run: pytest -q

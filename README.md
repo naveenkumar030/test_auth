@@ -70,7 +70,7 @@ The API expects MongoDB to be available by default. For isolated local experimen
 |---|---|
 | `MONGO_URI` | MongoDB connection string |
 | `JWT_SECRET` | Long, random signing secret; keep private |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | Access-token lifetime (default 60) |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | Access-token lifetime (default 15 minutes) |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | Refresh-session lifetime (default 7) |
 | `OTP_EXPIRE_MINUTES` | OTP lifetime (default 10) |
 | `GMAIL_ADDRESS` | Sender Gmail address |
@@ -102,8 +102,10 @@ Never commit your real `.env`, database credentials, signing keys or email app p
 - Refresh tokens are stored as SHA-256 digests and can be revoked.
 - Access and refresh JWTs have distinct `type` claims; protected routes require access tokens.
 - Configure `ALLOWED_ORIGINS` narrowly for your deployment.
-- Use HTTPS in production and set `COOKIE_SECURE=true` if refresh tokens are moved to secure cookies.
+- Use HTTPS in production. The current browser implementation stores access and refresh tokens in `sessionStorage`; this is more exposed to XSS than an HttpOnly refresh cookie, so move refresh-token handling to an HttpOnly, Secure, SameSite cookie before production.
 - The current browser UI keeps bearer tokens in session storage. This limits persistence after the browser session but does not protect tokens from JavaScript running through an XSS vulnerability. For a production deployment, prefer an HttpOnly, Secure, SameSite refresh cookie and a short-lived access token kept in memory.
+- Login currently supports email addresses; username registration and password-reset flows are not implemented yet.
+- Access tokens include a token-version claim, allowing password changes to invalidate already-issued access tokens as well as refresh sessions.
 - The in-process rate limiter is per worker and resets on restart. Use a shared store such as Redis for multi-worker or multi-instance deployments.
 - Review the admin bootstrap process before production; do not make a user an admin based only on client input.
 

@@ -240,3 +240,43 @@ def test_reset_email_uses_fragment_not_query_string(monkeypatch):
     main.send_password_reset_email("student@example.com", "Student", "opaque-reset-token")
     assert "#reset_token=opaque-reset-token" in sent["message"]
     assert "?reset_token=" not in sent["message"]
+
+
+def test_invalid_otp_does_not_disclose_account_state(auth_client):
+    client, _, _ = auth_client
+    missing = client.post("/api/verify-otp", json={
+        "email": "missing@example.com", "otp": "123456",
+    })
+    assert missing.status_code == 400
+    assert missing.json()["detail"] == "Invalid or expired verification code."
+
+    client.post("/api/register", json={
+        "fullname": "Pending Student",
+        "email": "otp-pending@example.com",
+        "password": "StrongPass1!",
+    })
+    wrong = client.post("/api/verify-otp", json={
+        "email": "otp-pending@example.com", "otp": "000000",
+    })
+    assert wrong.status_code == 400
+    assert wrong.json()["detail"] == missing.json()["detail"]
+
+
+def test_otp_attempts_are_capped_with_conditional_updates(auth_client):
+    client, captured, db = auth_client
+    client.post("/api/register", json={
+        "fullname": "Attempt Student",
+        "email": "attempts@example.com",
+        "password": "StrongPass1!",
+    })
+    for _ in range(main.OTP_MAX_ATTEMPTS):
+        response = client.post("/api/verify-otp", json={
+            "email": "attempts@example.com", "otp": "000000",
+        })
+        assert response.status_code == 400
+    user = db.users.find_one({"email": "attempts@example.com"})
+    assert user["otp"]["attempts"] == main.OTP_MAX_ATTEMPTS
+    blocked = client.post("/api/verify-otp", json={
+        "email": "attempts@example.com", "otp": captured["otp"],
+    })
+    assert blocked.status_code == 400

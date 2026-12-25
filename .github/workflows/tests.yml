@@ -21,8 +21,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-      - name: Run security helper tests
+      - name: Run authentication and security regression tests
         env:
           MONGO_URI: mongodb://localhost:27017/test_auth
           JWT_SECRET: ci-only-secret-key-that-is-longer-than-thirty-two-bytes
+          REDIS_URL: redis://localhost:6379/15
+          COOKIE_SECURE: "false"
         run: pytest -q
+      - name: Audit Python dependencies
+        run: |
+          python -m pip install --upgrade pip-audit
+          pip-audit -r requirements.txt

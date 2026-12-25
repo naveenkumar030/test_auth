@@ -653,7 +653,9 @@ def register(payload: RegisterRequest, request: Request, db=Depends(get_db)):
 @app.post("/api/verify-otp", tags=["auth"])
 def verify_otp(payload: VerifyOtpRequest, request: Request, db=Depends(get_db)):
     client_ip = request.client.host
-    rate_check(f"verify-otp:{client_ip}")    email = payload.email.lower().strip()
+    rate_check(f"verify-otp:{client_ip}")
+
+    email = payload.email.lower().strip()
     rate_check(f"verify-email:{email}")
     user = db[USERS_COL].find_one({"email": email})
 

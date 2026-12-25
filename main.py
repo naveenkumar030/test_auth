@@ -176,6 +176,20 @@ def send_password_reset_email(to_email: str, fullname: str, reset_token: str) ->
         server.sendmail(GMAIL_ADDRESS, to_email, msg.as_string())
 
 
+def deliver_otp_email(to_email: str, fullname: str, otp: str) -> None:
+    try:
+        send_otp_email(to_email, fullname, otp)
+    except Exception as exc:
+        logger.warning("OTP email delivery failed (%s)", type(exc).__name__)
+
+
+def deliver_password_reset_email(to_email: str, fullname: str, reset_token: str) -> None:
+    try:
+        send_password_reset_email(to_email, fullname, reset_token)
+    except Exception as exc:
+        logger.warning("Password reset email delivery failed (%s)", type(exc).__name__)
+
+
 # ─────────────────────────────────────────────
 # App & CORS
 # ─────────────────────────────────────────────
@@ -755,7 +769,7 @@ def register(payload: RegisterRequest, request: Request, background_tasks: Backg
         try:
             db[USERS_COL].insert_one(user_doc)
             redis_set_once(f"otp-resend:{email}", OTP_RESEND_COOLDOWN)
-            background_tasks.add_task(send_otp_email, email, payload.fullname.strip(), otp)
+            background_tasks.add_task(deliver_otp_email, email, payload.fullname.strip(), otp)
         except DuplicateKeyError:
             # A concurrent registration won the unique-email race. Do not reveal it.
             pass
@@ -844,7 +858,7 @@ def resend_otp(payload: ResendOtpRequest, request: Request, background_tasks: Ba
             }}},
         )
         if changed.modified_count == 1:
-            background_tasks.add_task(send_otp_email, email, user.get("fullname", "there"), otp)
+            background_tasks.add_task(deliver_otp_email, email, user.get("fullname", "there"), otp)
 
     return {"message": "If a pending registration exists, a verification code will be sent when available."}
 
@@ -976,10 +990,9 @@ def request_password_reset(payload: PasswordResetRequest, request: Request, back
             "created_at": now,
             "expires_at": now + timedelta(minutes=PASSWORD_RESET_EXPIRE_MINUTES),
         })
-        try:
-            background_tasks.add_task(send_password_reset_email, email, user.get("fullname", "there"), reset_token)
-        except Exception:
-            logger.exception("Password reset email delivery failed")
+        background_tasks.add_task(
+            deliver_password_reset_email, email, user.get("fullname", "there"), reset_token
+        )
     return {"message": "If an account exists for that email, a password reset link will be sent."}
 
 

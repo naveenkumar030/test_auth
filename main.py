@@ -14,7 +14,8 @@ from pymongo import MongoClient, ASCENDING
 from pymongo.errors import DuplicateKeyError, ConnectionFailure
 
 from passlib.context import CryptContext
-from jose import JWTError, jwt
+import jwt
+from jwt import InvalidTokenError
 from datetime import datetime, timedelta, timezone
 
 import os
@@ -608,7 +609,7 @@ async def get_current_user(
         user_id: str = payload.get("sub")
         if payload.get("type") != "access" or not user_id:
             raise HTTPException(status_code=401, detail="Invalid access token")
-    except JWTError:
+    except InvalidTokenError:
         raise HTTPException(status_code=401, detail="Token invalid or expired")
 
     user = db[USERS_COL].find_one({"_id": user_id}, {"password_hash": 0})
@@ -937,7 +938,7 @@ def refresh_access_token(request: Request, response: Response, db=Depends(get_db
         if data.get("type") != "refresh":
             raise ValueError("Wrong token type")
         user_id = data["sub"]
-    except (JWTError, ValueError, KeyError):
+    except (InvalidTokenError, ValueError, KeyError):
         clear_auth_cookies(response)
         raise HTTPException(status_code=401, detail="Invalid or expired refresh session")
 

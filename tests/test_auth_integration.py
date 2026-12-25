@@ -91,7 +91,9 @@ def test_register_verify_login_and_cookie_refresh_rotation(auth_client):
     )
     assert logout.status_code == 200
     assert db.sessions.count_documents({}) == 0
-    assert client.post("/api/refresh", headers={"X-CSRF-Token": client.cookies.get("csrf_token") or ""}).status_code == 401
+    # Restore only the CSRF double-submit value to prove the refresh cookie was revoked.
+    client.cookies.set("csrf_token", csrf, path="/")
+    assert client.post("/api/refresh", headers={"X-CSRF-Token": csrf}).status_code == 401
 
 
 def test_password_reset_is_one_time_and_revokes_existing_sessions(auth_client):

@@ -69,6 +69,37 @@
 
       <p class="signup-line stagger" style="animation-delay:.4s">New here? <a href="register.html" data-nav="register.html">Create an account</a></p>
 
+      <p class="signup-line" id="forgotPasswordLine" style="margin-top:-.4rem;"><a href="#" id="forgotPasswordLink">Forgot password?</a></p>
+
+      <section id="passwordRecovery" style="display:none; text-align:left;">
+        <h1 class="title" id="recoveryTitle">Reset your password</h1>
+        <p class="subtitle" id="recoverySubtitle">Enter your account email. If it exists, we will send a reset link.</p>
+        <form id="forgotPasswordForm" novalidate>
+          <div class="field" id="recoveryEmailField">
+            <input type="email" id="recoveryEmail" autocomplete="email" required>
+            <label for="recoveryEmail">Email address</label>
+            <span class="underline"></span>
+          </div>
+          <p id="recoveryMessage" role="status" style="min-height:1.2rem;"></p>
+          <button type="submit" class="btn-login" id="recoverySubmit"><span class="btn-label">Send reset link</span></button>
+        </form>
+        <form id="resetPasswordForm" style="display:none;" novalidate>
+          <div class="field" id="newPasswordField">
+            <input type="password" id="newPassword" autocomplete="new-password" required>
+            <label for="newPassword">New password</label>
+            <span class="underline"></span>
+          </div>
+          <div class="field" id="confirmNewPasswordField">
+            <input type="password" id="confirmNewPassword" autocomplete="new-password" required>
+            <label for="confirmNewPassword">Confirm new password</label>
+            <span class="underline"></span>
+          </div>
+          <p id="resetMessage" role="status" style="min-height:1.2rem;"></p>
+          <button type="submit" class="btn-login"><span class="btn-label">Update password</span></button>
+        </form>
+        <p class="signup-line"><a href="login.html" id="backToLogin">Back to sign in</a></p>
+      </section>
+
       <div id="dashboard" style="display: none; text-align: center;">
         <h1 class="title" style="margin-bottom: 0.5rem;">User Dashboard</h1>
         <p class="subtitle" id="welcomeMsg" style="margin-bottom: 1.5rem;">Welcome back!</p>
@@ -99,6 +130,7 @@
   const passInput = document.getElementById('password');
   const userField = document.getElementById('userField');
   const passField = document.getElementById('passField');
+  let accessToken = null;
 
   wireFloatingField(userInput, 'focus-a');
   wireFloatingField(passInput, 'focus-b');
@@ -106,51 +138,45 @@
   wirePasswordToggle(document.getElementById('togglePass'), passInput, document.getElementById('eyeIcon'));
   wireRipple(document.getElementById('loginBtn'));
 
+  function csrfToken() {
+    const item = document.cookie.split('; ').find(row => row.startsWith('csrf_token='));
+    return item ? decodeURIComponent(item.split('=').slice(1).join('=')) : '';
+  }
+  function csrfHeaders() {
+    return { 'X-CSRF-Token': csrfToken() };
+  }
   function clearSession() {
+    accessToken = null;
     sessionStorage.removeItem('access_token');
     sessionStorage.removeItem('refresh_token');
-    localStorage.removeItem('access_token'); // clear tokens saved by older versions
+    localStorage.removeItem('access_token');
   }
 
   async function refreshSession() {
-    const refreshToken = sessionStorage.getItem('refresh_token');
-    if (!refreshToken) return null;
-
     const response = await fetch('/api/refresh', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: refreshToken })
+      credentials: 'same-origin',
+      headers: csrfHeaders()
     });
     if (!response.ok) return null;
-
     const tokens = await response.json();
-    sessionStorage.setItem('access_token', tokens.access_token);
-    if (tokens.refresh_token) sessionStorage.setItem('refresh_token', tokens.refresh_token);
-    return tokens.access_token;
+    accessToken = tokens.access_token;
+    return accessToken;
   }
 
   async function checkAuth() {
-    let token = sessionStorage.getItem('access_token');
-    if (!token) {
-      showLoginForm();
-      return;
-    }
-
     try {
+      let token = accessToken || await refreshSession();
+      if (!token) { showLoginForm(); return; }
       let response = await fetch('/api/me', {
         headers: { 'Authorization': 'Bearer ' + token }
       });
       if (response.status === 401) {
         token = await refreshSession();
-        if (token) {
-          response = await fetch('/api/me', {
-            headers: { 'Authorization': 'Bearer ' + token }
-          });
-        }
+        if (token) response = await fetch('/api/me', { headers: { 'Authorization': 'Bearer ' + token } });
       }
       if (!response || !response.ok) throw new Error('Unauthorized');
-      const data = await response.json();
-      showDashboard(data, token);
+      showDashboard(await response.json(), token);
     } catch (e) {
       clearSession();
       showLoginForm();
@@ -159,6 +185,8 @@
 
   function showLoginForm() {
     document.getElementById('loginForm').style.display = 'block';
+    document.getElementById('passwordRecovery').style.display = 'none';
+    document.getElementById('forgotPasswordLine').style.display = 'block';
     document.querySelector('.mark').style.display = 'flex';
     document.querySelector('h1.title').style.display = 'block';
     document.querySelector('p.subtitle').style.display = 'block';
@@ -168,20 +196,18 @@
 
   async function showDashboard(user, token) {
     document.getElementById('loginForm').style.display = 'none';
+    document.getElementById('passwordRecovery').style.display = 'none';
+    document.getElementById('forgotPasswordLine').style.display = 'none';
     document.querySelector('.mark').style.display = 'none';
     document.querySelector('h1.title').style.display = 'none';
     document.querySelector('p.subtitle').style.display = 'none';
     document.querySelector('.signup-line').style.display = 'none';
-    
     document.getElementById('dashboard').style.display = 'block';
     document.getElementById('dbFullname').textContent = user.fullname;
     document.getElementById('dbEmail').textContent = user.email;
     document.getElementById('welcomeMsg').textContent = 'Signed in as ' + user.email;
-
     try {
-      const usersResponse = await fetch('/api/admin/users', {
-        headers: { 'Authorization': 'Bearer ' + token }
-      });
+      const usersResponse = await fetch('/api/admin/users', { headers: { 'Authorization': 'Bearer ' + token } });
       if (usersResponse.ok) {
         const usersData = await usersResponse.json();
         document.getElementById('dbUsersCount').textContent = `${usersData.total} user(s) total`;
@@ -192,27 +218,91 @@
   }
 
   document.getElementById('logoutBtn').addEventListener('click', async () => {
-    const accessToken = sessionStorage.getItem('access_token');
-    const refreshToken = sessionStorage.getItem('refresh_token');
     try {
-      if (accessToken && refreshToken) {
-        await fetch('/api/logout', {
-          method: 'POST',
-          headers: {
-            'Authorization': 'Bearer ' + accessToken,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ refresh_token: refreshToken })
-        });
-      }
+      if (accessToken) await fetch('/api/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Authorization': 'Bearer ' + accessToken, ...csrfHeaders() }
+      });
     } finally {
       clearSession();
       showLoginForm();
     }
   });
 
-  // Call on load
-  checkAuth();
+  document.getElementById('forgotPasswordLink').addEventListener('click', e => {
+    e.preventDefault();
+    document.getElementById('loginForm').style.display = 'none';
+    document.getElementById('forgotPasswordLine').style.display = 'none';
+    document.querySelector('.signup-line').style.display = 'none';
+    document.querySelector('.mark').style.display = 'none';
+    document.querySelector('h1.title').style.display = 'none';
+    document.querySelector('p.subtitle').style.display = 'none';
+    document.getElementById('passwordRecovery').style.display = 'block';
+    document.getElementById('forgotPasswordForm').style.display = 'block';
+    document.getElementById('resetPasswordForm').style.display = 'none';
+  });
+
+  document.getElementById('backToLogin').addEventListener('click', e => {
+    e.preventDefault();
+    history.replaceState(null, '', '/login.html');
+    showLoginForm();
+  });
+
+  document.getElementById('forgotPasswordForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const email = document.getElementById('recoveryEmail').value.trim();
+    const message = document.getElementById('recoveryMessage');
+    message.textContent = '';
+    try {
+      const response = await fetch('/api/password/forgot', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email })
+      });
+      const data = await response.json();
+      message.textContent = response.ok ? data.message : (data.detail || 'Unable to process request.');
+    } catch {
+      message.textContent = 'Unable to connect. Please try again.';
+    }
+  });
+
+  const resetToken = new URLSearchParams(location.search).get('reset_token');
+  if (resetToken) {
+    document.getElementById('loginForm').style.display = 'none';
+    document.getElementById('forgotPasswordLine').style.display = 'none';
+    document.querySelector('.signup-line').style.display = 'none';
+    document.querySelector('.mark').style.display = 'none';
+    document.querySelector('h1.title').style.display = 'none';
+    document.querySelector('p.subtitle').style.display = 'none';
+    document.getElementById('passwordRecovery').style.display = 'block';
+    document.getElementById('forgotPasswordForm').style.display = 'none';
+    document.getElementById('resetPasswordForm').style.display = 'block';
+    document.getElementById('recoveryTitle').textContent = 'Choose a new password';
+    document.getElementById('recoverySubtitle').textContent = 'Use a strong password you have not used before.';
+    document.getElementById('resetPasswordForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const password = document.getElementById('newPassword').value;
+      const confirm = document.getElementById('confirmNewPassword').value;
+      const message = document.getElementById('resetMessage');
+      if (password !== confirm) { message.textContent = 'Passwords do not match.'; return; }
+      try {
+        const response = await fetch('/api/password/reset', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: resetToken, new_password: password })
+        });
+        const data = await response.json();
+        message.textContent = data.message || data.detail || 'Unable to reset password.';
+        if (response.ok) {
+          history.replaceState(null, '', '/login.html');
+          setTimeout(showLoginForm, 1500);
+        }
+      } catch {
+        message.textContent = 'Unable to connect. Please try again.';
+      }
+    });
+  } else {
+    checkAuth();
+  }
 
   wireSubmit({
     formEl: document.getElementById('loginForm'),
@@ -225,37 +315,27 @@
     onSuccess: async function(){
       try {
         const response = await fetch('/api/login', {
-          method: 'POST',
+          method: 'POST', credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            identifier: userInput.value,
-            password: passInput.value
-          })
+          body: JSON.stringify({ identifier: userInput.value, password: passInput.value })
         });
-
         if (response.ok) {
           const data = await response.json();
-          sessionStorage.setItem('access_token', data.access_token);
-          sessionStorage.setItem('refresh_token', data.refresh_token);
+          accessToken = data.access_token;
           checkAuth();
           return true;
-        } else {
-          const errorData = await response.json();
-          let msg = errorData.detail;
-          if (Array.isArray(msg)) {
-            msg = msg.map(e => e.msg).join(", ");
-          }
-          if (response.status === 403 && /verify/i.test(msg || "")) {
-            if (confirm((msg || "Please verify your email first.") + "\n\nSend a new verification code now?")) {
-              window.navigateTo('register.html?verify=' + encodeURIComponent(userInput.value.trim()));
-            }
-          } else {
-            alert("Error: " + (msg || "Login failed"));
-          }
-          return false;
         }
+        const errorData = await response.json();
+        let msg = errorData.detail;
+        if (Array.isArray(msg)) msg = msg.map(e => e.msg).join(', ');
+        if (response.status === 403 && /verify/i.test(msg || '')) {
+          if (confirm((msg || 'Please verify your email first.') + '\n\nSend a new verification code now?')) {
+            window.navigateTo('register.html?verify=' + encodeURIComponent(userInput.value.trim()));
+          }
+        } else alert('Error: ' + (msg || 'Login failed'));
+        return false;
       } catch (err) {
-        alert("Failed to connect to server.");
+        alert('Failed to connect to server.');
         return false;
       }
     }

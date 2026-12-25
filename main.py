@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 import os
 import re
 import time
-import random
+import secrets
 import hashlib
 import smtplib
 import logging
@@ -80,7 +80,7 @@ OTP_RESEND_COOLDOWN = 45    # seconds between resend requests
 
 
 def generate_otp() -> str:
-    return "".join(random.choices("0123456789", k=OTP_LENGTH))
+    return f"{secrets.randbelow(10 ** OTP_LENGTH):0{OTP_LENGTH}d}"
 
 def hash_otp(otp: str) -> str:
     # OTPs are short-lived and low-entropy, but we still avoid storing them
@@ -88,10 +88,6 @@ def hash_otp(otp: str) -> str:
     return hashlib.sha256(otp.encode()).hexdigest()
 
 def send_otp_email(to_email: str, fullname: str, otp: str):
-    logger.info("=========================================")
-    logger.info("DEVELOPMENT OTP VERIFICATION CODE FOR %s: %s", to_email, otp)
-    logger.info("=========================================")
-
     if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
         logger.warning("GMAIL_ADDRESS / GMAIL_APP_PASSWORD not configured — skipping email dispatch")
         return
@@ -136,7 +132,7 @@ def send_otp_email(to_email: str, fullname: str, otp: str):
         else:
             raise HTTPException(
                 status_code=502,
-                detail=f"Failed to send verification email. Use local dev OTP: {otp}"
+                detail="Failed to send verification email. Please try again later."
             )
 
 
@@ -149,12 +145,14 @@ app = FastAPI(
     version="1.0.0",
 )
 
+ALLOWED_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000").split(",") if origin.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],          # tighten to your frontend domain in production
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -361,6 +359,7 @@ def startup():
         db[USERS_COL].create_index([("email", ASCENDING)], unique=True)
         db[USERS_COL].create_index([("username", ASCENDING)], unique=True, sparse=True)
         db[SESSIONS_COL].create_index([("user_id", ASCENDING)])
+        db[SESSIONS_COL].create_index([("token_hash", ASCENDING)], unique=True)
         db[SESSIONS_COL].create_index(
             [("expires_at", ASCENDING)], expireAfterSeconds=0  # TTL index — auto-deletes expired sessions
         )
@@ -369,10 +368,11 @@ def startup():
         app.state.db_is_mock = False
         logger.info("Connected to MongoDB Atlas  db=%s", DB_NAME)
     except Exception as exc:
-        logger.warning("MongoDB connection failed: %s", exc)
-        logger.warning("FALLING BACK TO IN-MEMORY MOCK DATABASE FOR LOCAL TESTING!")
-        db = MockDatabase()
-        app.state.db = db
+        if os.getenv("ALLOW_MOCK_DB", "false").lower() != "true":
+            logger.exception("MongoDB connection failed; refusing to start without persistent storage")
+            raise RuntimeError("MongoDB is unavailable. Configure MONGO_URI or explicitly set ALLOW_MOCK_DB=true for local-only development.") from exc
+        logger.warning("MongoDB connection failed; using explicitly enabled in-memory development database: %s", exc)
+        app.state.db = MockDatabase()
         app.state.db_is_mock = True
 
 
@@ -401,6 +401,11 @@ def create_token(data: dict, expires_delta: timedelta) -> str:
 def decode_token(token: str) -> dict:
     return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
 
+
+def hash_token(token: str) -> str:
+    """Store only a one-way digest of refresh tokens in the database."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
 def rate_check(key: str):
     """Raise 429 if key exceeded RATE_LIMIT_MAX requests in RATE_LIMIT_WINDOW seconds."""
     now = time.time()
@@ -422,14 +427,14 @@ async def get_current_user(
     try:
         payload = decode_token(credentials.credentials)
         user_id: str = payload.get("sub")
-        if not user_id:
-            raise HTTPException(status_code=401, detail="Invalid token")
+        if payload.get("type") != "access" or not user_id:
+            raise HTTPException(status_code=401, detail="Invalid access token")
     except JWTError:
         raise HTTPException(status_code=401, detail="Token invalid or expired")
 
     user = db[USERS_COL].find_one({"_id": user_id}, {"password_hash": 0})
-    if not user:
-        raise HTTPException(status_code=401, detail="User not found")
+    if not user or not user.get("is_active", True):
+        raise HTTPException(status_code=401, detail="User not found or inactive")
     return user
 
 
@@ -740,7 +745,7 @@ def login(payload: LoginRequest, request: Request, db=Depends(get_db)):
     # Persist refresh token for revocation support
     db[SESSIONS_COL].insert_one({
         "user_id":    user_id,
-        "token":      refresh_token,
+        "token_hash": hash_token(refresh_token),
         "created_at": datetime.now(timezone.utc),
         "expires_at": datetime.now(timezone.utc) + timedelta(days=REFRESH_EXPIRE),
         "ip":         client_ip,
@@ -774,23 +779,32 @@ def refresh_access_token(payload: RefreshRequest, db=Depends(get_db)):
         if data.get("type") != "refresh":
             raise ValueError("Wrong token type")
         user_id = data["sub"]
-    except (JWTError, ValueError):
+    except (JWTError, ValueError, KeyError):
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
 
-    session = db[SESSIONS_COL].find_one({"token": payload.refresh_token})
-    if not session:
+    token_digest = hash_token(payload.refresh_token)
+    session = db[SESSIONS_COL].find_one({"token_hash": token_digest})
+    if not session or session.get("user_id") != user_id:
         raise HTTPException(status_code=401, detail="Session not found or revoked")
 
-    new_access = create_token(
-        {"sub": user_id, "type": "access"},
-        timedelta(minutes=ACCESS_EXPIRE),
-    )
-    return {
-        "access_token": new_access,
-        "token_type":   "bearer",
-        "expires_in":   ACCESS_EXPIRE * 60,
-    }
+    user = db[USERS_COL].find_one({"_id": user_id})
+    if not user or not user.get("is_active", True):
+        db[SESSIONS_COL].delete_one({"token_hash": token_digest})
+        raise HTTPException(status_code=401, detail="Account is unavailable")
 
+    # Rotate refresh tokens so the previous token cannot be reused.
+    db[SESSIONS_COL].delete_one({"token_hash": token_digest})
+    new_access = create_token({"sub": user_id, "type": "access"}, timedelta(minutes=ACCESS_EXPIRE))
+    new_refresh = create_token({"sub": user_id, "type": "refresh"}, timedelta(days=REFRESH_EXPIRE))
+    now = datetime.now(timezone.utc)
+    db[SESSIONS_COL].insert_one({
+        "user_id": user_id,
+        "token_hash": hash_token(new_refresh),
+        "created_at": now,
+        "expires_at": now + timedelta(days=REFRESH_EXPIRE),
+        "ip": session.get("ip"),
+    })
+    return {"access_token": new_access, "refresh_token": new_refresh, "token_type": "bearer", "expires_in": ACCESS_EXPIRE * 60}
 
 # ── Logout ────────────────────────────────────
 @app.post("/api/logout", tags=["auth"])
@@ -799,7 +813,7 @@ def logout(
     current_user=Depends(get_current_user),
     db=Depends(get_db),
 ):
-    db[SESSIONS_COL].delete_one({"token": payload.refresh_token})
+    db[SESSIONS_COL].delete_one({"token_hash": hash_token(payload.refresh_token)})
     logger.info("User logged out: %s", current_user.get("email"))
     return {"message": "Logged out successfully"}
 

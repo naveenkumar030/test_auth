@@ -1,0 +1,143 @@
+import os
+
+os.environ.setdefault("MONGO_URI", "mongodb://localhost:27017/test_auth")
+os.environ.setdefault("JWT_SECRET", "integration-test-secret-key-with-at-least-32-bytes")
+os.environ.setdefault("REDIS_URL", "redis://localhost:6379/15")
+os.environ.setdefault("COOKIE_SECURE", "false")
+os.environ.setdefault("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000")
+
+import mongomock
+import pytest
+from fastapi.testclient import TestClient
+from fastapi import HTTPException
+
+import main
+
+
+class FakeRedis:
+    def __init__(self):
+        self.counts = {}
+
+    def eval(self, script, numkeys, key, window):
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key]
+
+
+@pytest.fixture
+def auth_client(monkeypatch):
+    db = mongomock.MongoClient().userdata
+    db.users.create_index("email", unique=True)
+    main.app.state.db = db
+    main.app.state.redis = FakeRedis()
+    main.app.state.db_is_mock = False
+    captured = {}
+    monkeypatch.setattr(main, "send_otp_email", lambda email, name, otp: captured.update(otp=otp))
+    monkeypatch.setattr(
+        main, "send_password_reset_email",
+        lambda email, name, token: captured.update(reset_token=token),
+    )
+
+    original_startup = main.app.router.on_startup[:]
+    main.app.router.on_startup.clear()
+    try:
+        with TestClient(main.app) as client:
+            yield client, captured, db
+    finally:
+        main.app.router.on_startup[:] = original_startup
+
+
+def create_verified_user(client, captured, email="student@example.com"):
+    response = client.post("/api/register", json={
+        "fullname": "Test Student",
+        "email": email,
+        "password": "StrongPass1!",
+    })
+    assert response.status_code == 201
+    verified = client.post("/api/verify-otp", json={"email": email, "otp": captured["otp"]})
+    assert verified.status_code == 200
+
+
+def test_register_verify_login_and_cookie_refresh_rotation(auth_client):
+    client, captured, db = auth_client
+    create_verified_user(client, captured)
+
+    login = client.post("/api/login", json={
+        "identifier": "student@example.com",
+        "password": "StrongPass1!",
+    })
+    assert login.status_code == 200
+    body = login.json()
+    assert body["access_token"]
+    assert "refresh_token" not in body
+    assert "httponly" in login.headers.get("set-cookie", "").lower()
+    assert client.cookies.get("refresh_token")
+    assert client.cookies.get("csrf_token")
+
+    access = body["access_token"]
+    csrf = client.cookies.get("csrf_token")
+    rejected = client.post("/api/refresh")
+    assert rejected.status_code == 403
+
+    refreshed = client.post("/api/refresh", headers={"X-CSRF-Token": csrf})
+    assert refreshed.status_code == 200
+    assert refreshed.json()["access_token"]
+    assert "refresh_token" not in refreshed.json()
+    assert db.sessions.count_documents({}) == 1
+
+    logout = client.post(
+        "/api/logout",
+        headers={"Authorization": f"Bearer {refreshed.json()['access_token']}",
+                 "X-CSRF-Token": client.cookies.get("csrf_token")},
+    )
+    assert logout.status_code == 200
+    assert db.sessions.count_documents({}) == 0
+    assert client.post("/api/refresh", headers={"X-CSRF-Token": client.cookies.get("csrf_token") or ""}).status_code == 401
+
+
+def test_password_reset_is_one_time_and_revokes_existing_sessions(auth_client):
+    client, captured, db = auth_client
+    create_verified_user(client, captured, "reset@example.com")
+    login = client.post("/api/login", json={
+        "identifier": "reset@example.com", "password": "StrongPass1!",
+    })
+    old_access = login.json()["access_token"]
+
+    requested = client.post("/api/password/forgot", json={"email": "reset@example.com"})
+    assert requested.status_code == 200
+    assert "If an account exists" in requested.json()["message"]
+    token = captured["reset_token"]
+
+    reset = client.post("/api/password/reset", json={
+        "token": token, "new_password": "NewStrongPass2!",
+    })
+    assert reset.status_code == 200
+    assert db.sessions.count_documents({}) == 0
+    assert client.get("/api/me", headers={"Authorization": f"Bearer {old_access}"}).status_code == 401
+
+    replay = client.post("/api/password/reset", json={
+        "token": token, "new_password": "AnotherStrong3!",
+    })
+    assert replay.status_code == 400
+
+    new_login = client.post("/api/login", json={
+        "identifier": "reset@example.com", "password": "NewStrongPass2!",
+    })
+    assert new_login.status_code == 200
+
+
+def test_password_reset_request_does_not_reveal_unknown_accounts(auth_client):
+    client, captured, _ = auth_client
+    response = client.post("/api/password/forgot", json={"email": "nobody@example.com"})
+    assert response.status_code == 200
+    assert "If an account exists" in response.json()["message"]
+    assert "reset_token" not in captured
+
+
+def test_redis_rate_limit_fails_closed_when_limit_is_exceeded(auth_client):
+    _, _, _ = auth_client
+    key = "test-rate-limit"
+    for _ in range(main.RATE_LIMIT_MAX):
+        main.rate_check(key)
+    with pytest.raises(HTTPException) as error:
+        main.rate_check(key)
+    assert error.value.status_code == 429

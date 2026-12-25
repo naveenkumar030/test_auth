@@ -3,7 +3,7 @@ FastAPI backend for Login / Register UI
 MongoDB Atlas · JWT Auth · bcrypt hashing · rate limiting · input validation
 """
 
-from fastapi import FastAPI, HTTPException, Depends, Request, status, Query
+from fastapi import FastAPI, HTTPException, Depends, Request, Response, status, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import JSONResponse, FileResponse
@@ -26,8 +26,10 @@ import smtplib
 import logging
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from collections import defaultdict
 from typing import Optional
+from html import escape as html_escape
+from redis import Redis
+from redis.exceptions import RedisError
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -63,10 +65,17 @@ ALGORITHM      = "HS256"
 ACCESS_EXPIRE  = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 15))    # 15 minutes
 REFRESH_EXPIRE = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS",   7))     # 7 days
 
-# Simple in-process rate limiter (swap for Redis in production)
-_rate_store: dict = defaultdict(list)
-RATE_LIMIT_MAX     = 10   # max attempts
-RATE_LIMIT_WINDOW  = 60   # seconds
+REDIS_URL = os.getenv("REDIS_URL")
+if not REDIS_URL:
+    raise RuntimeError("REDIS_URL is required. Configure a shared Redis instance for rate limiting.")
+RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_MAX", "10"))
+RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
+REFRESH_COOKIE_NAME = "refresh_token"
+CSRF_COOKIE_NAME = "csrf_token"
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
+COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "strict").lower()
+FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "http://localhost:8000").rstrip("/")
+PASSWORD_RESET_EXPIRE_MINUTES = int(os.getenv("PASSWORD_RESET_EXPIRE_MINUTES", "30"))
 
 # ─────────────────────────────────────────────
 # Gmail SMTP (App Password) + OTP config
@@ -138,6 +147,29 @@ def send_otp_email(to_email: str, fullname: str, otp: str):
             )
 
 
+def send_password_reset_email(to_email: str, fullname: str, reset_token: str) -> None:
+    if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
+        logger.warning("Password reset email is not configured")
+        return
+    reset_url = f"{FRONTEND_BASE_URL}/login.html?reset_token={reset_token}"
+    safe_name = html_escape(fullname)
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = "Reset your password"
+    msg["From"] = GMAIL_ADDRESS
+    msg["To"] = to_email
+    msg.attach(MIMEText(
+        f"Hi {fullname},\\n\\nUse this link within {PASSWORD_RESET_EXPIRE_MINUTES} minutes to reset your password:\\n{reset_url}\\n\\nIf you did not request this, ignore this email.",
+        "plain",
+    ))
+    msg.attach(MIMEText(
+        f'<p>Hi {safe_name},</p><p><a href="{reset_url}">Reset your password</a></p><p>This link expires in {PASSWORD_RESET_EXPIRE_MINUTES} minutes. If you did not request this, ignore this email.</p>',
+        "html",
+    ))
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=10) as server:
+        server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+        server.sendmail(GMAIL_ADDRESS, to_email, msg.as_string())
+
+
 # ─────────────────────────────────────────────
 # App & CORS
 # ─────────────────────────────────────────────
@@ -154,7 +186,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
 )
 
 
@@ -376,9 +408,14 @@ def startup():
         db[SESSIONS_COL].create_index([("user_id", ASCENDING)])
         db[SESSIONS_COL].create_index([("token_hash", ASCENDING)], unique=True, sparse=True)
         db[SESSIONS_COL].create_index(
-            [("expires_at", ASCENDING)], expireAfterSeconds=0  # TTL index — auto-deletes expired sessions
+            [("expires_at", ASCENDING)], expireAfterSeconds=0
         )
+        db["password_resets"].create_index([("token_hash", ASCENDING)], unique=True)
+        db["password_resets"].create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
 
+        redis_client = Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=3, socket_timeout=3)
+        redis_client.ping()
+        app.state.redis = redis_client
         app.state.db = db
         app.state.db_is_mock = False
         logger.info("Connected to MongoDB Atlas  db=%s", DB_NAME)
@@ -422,25 +459,60 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 def rate_check(key: str):
-    """Raise 429 if key exceeded RATE_LIMIT_MAX requests in RATE_LIMIT_WINDOW seconds."""
-    now = time.time()
-    window_start = now - RATE_LIMIT_WINDOW
-    hits = _rate_store[key] = [t for t in _rate_store[key] if t > window_start]
-    if len(hits) >= RATE_LIMIT_MAX:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many requests. Please wait and try again.",
-        )
-    hits.append(now)
-    # Bound memory growth from attacker-controlled rate-limit keys.
-    if len(_rate_store) > 5000:
-        cutoff = now - RATE_LIMIT_WINDOW
-        for stored_key in list(_rate_store.keys()):
-            active_hits = [t for t in _rate_store[stored_key] if t > cutoff]
-            if active_hits:
-                _rate_store[stored_key] = active_hits
-            else:
-                _rate_store.pop(stored_key, None)
+    """Enforce a shared fixed-window limit with Redis; fail closed if Redis is unavailable."""
+    redis_client = getattr(app.state, "redis", None)
+    if redis_client is None:
+        raise HTTPException(status_code=503, detail="Rate limiting service is unavailable")
+    # Hash identifiers so email addresses/IPs are not stored in Redis key names.
+    redis_key = "auth-rate:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+    script = """
+    local count = redis.call('INCR', KEYS[1])
+    if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+    return count
+    """
+    try:
+        count = int(redis_client.eval(script, 1, redis_key, RATE_LIMIT_WINDOW))
+    except RedisError:
+        logger.exception("Redis rate limiter unavailable")
+        raise HTTPException(status_code=503, detail="Rate limiting service is temporarily unavailable")
+    if count > RATE_LIMIT_MAX:
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait and try again.")
+
+
+def set_refresh_cookie(response: Response, refresh_token: str) -> str:
+    csrf_token = secrets.token_urlsafe(32)
+    response.set_cookie(
+        key=REFRESH_COOKIE_NAME, value=refresh_token,
+        max_age=REFRESH_EXPIRE * 24 * 60 * 60, httponly=True,
+        secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/api",
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME, value=csrf_token,
+        max_age=REFRESH_EXPIRE * 24 * 60 * 60, httponly=False,
+        secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/api",
+    )
+    return csrf_token
+
+
+def clear_auth_cookies(response: Response) -> None:
+    response.delete_cookie(REFRESH_COOKIE_NAME, path="/api", secure=COOKIE_SECURE, httponly=True, samesite=COOKIE_SAMESITE)
+    response.delete_cookie(CSRF_COOKIE_NAME, path="/api", secure=COOKIE_SECURE, httponly=False, samesite=COOKIE_SAMESITE)
+
+
+def validate_csrf(request: Request) -> None:
+    cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
+    header_token = request.headers.get("X-CSRF-Token", "")
+    if not cookie_token or not header_token or not hmac.compare_digest(cookie_token, header_token):
+        raise HTTPException(status_code=403, detail="CSRF validation failed")
+    origin = request.headers.get("Origin")
+    if origin and origin.rstrip("/") not in ALLOWED_ORIGINS:
+        raise HTTPException(status_code=403, detail="Untrusted request origin")
+
+
+def validate_request_origin(request: Request) -> None:
+    origin = request.headers.get("Origin")
+    if origin and origin.rstrip("/") not in ALLOWED_ORIGINS:
+        raise HTTPException(status_code=403, detail="Untrusted request origin")
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(bearer),
@@ -508,8 +580,21 @@ class LoginRequest(BaseModel):
         return v
 
 
-class RefreshRequest(BaseModel):
-    refresh_token: str
+class PasswordResetRequest(BaseModel):
+    email: EmailStr
+
+
+class PasswordResetConfirm(BaseModel):
+    token: str
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def reset_password_strength(cls, v: str) -> str:
+        if len(v.encode("utf-8")) > 72 or not PASSWORD_PATTERN.match(v):
+            raise ValueError("Password must be 8-72 characters and include uppercase, lowercase, a digit, and a special character")
+        return v
+
 
 class VerifyOtpRequest(BaseModel):
     email: EmailStr
@@ -730,25 +815,15 @@ def resend_otp(payload: ResendOtpRequest, request: Request, db=Depends(get_db)):
 
 # ── Login ─────────────────────────────────────
 @app.post("/api/login", tags=["auth"])
-def login(payload: LoginRequest, request: Request, db=Depends(get_db)):
+def login(payload: LoginRequest, request: Request, response: Response, db=Depends(get_db)):
+    validate_request_origin(request)
     client_ip = request.client.host
     rate_check(f"login:{client_ip}")
-
     identifier = payload.identifier.strip()
     rate_check(f"login-identifier:{identifier.lower()}")
-
-    query = (
-        {"email": identifier.lower()}
-        if "@" in identifier
-        else {"username": identifier}
-    )
+    query = {"email": identifier.lower()} if "@" in identifier else {"username": identifier}
     user = db[USERS_COL].find_one(query)
-
-    auth_err = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Invalid credentials",
-    )
-
+    auth_err = HTTPException(status_code=401, detail="Invalid credentials")
     if not user:
         raise auth_err
     if not user.get("is_active", True):
@@ -756,14 +831,10 @@ def login(payload: LoginRequest, request: Request, db=Depends(get_db)):
     if not verify_password(payload.password, user["password_hash"]):
         raise auth_err
     if not user.get("is_verified", False):
-        raise HTTPException(
-            status_code=403,
-            detail="Please verify your email before signing in",
-        )
+        raise HTTPException(status_code=403, detail="Please verify your email before signing in")
 
     user_id = str(user["_id"])
-
-    access_token  = create_token(
+    access_token = create_token(
         {"sub": user_id, "type": "access", "ver": user.get("token_version", 0)},
         timedelta(minutes=ACCESS_EXPIRE),
     )
@@ -771,89 +842,136 @@ def login(payload: LoginRequest, request: Request, db=Depends(get_db)):
         {"sub": user_id, "type": "refresh", "ver": user.get("token_version", 0)},
         timedelta(days=REFRESH_EXPIRE),
     )
-
-    # Persist refresh token for revocation support
+    now = datetime.now(timezone.utc)
     db[SESSIONS_COL].insert_one({
-        "user_id":    user_id,
-        "token_hash": hash_token(refresh_token),
-        "created_at": datetime.now(timezone.utc),
-        "expires_at": datetime.now(timezone.utc) + timedelta(days=REFRESH_EXPIRE),
-        "ip":         client_ip,
+        "user_id": user_id, "token_hash": hash_token(refresh_token),
+        "created_at": now, "expires_at": now + timedelta(days=REFRESH_EXPIRE),
+        "ip": client_ip,
     })
-
     db[USERS_COL].update_one(
         {"_id": user_id},
-        {"$set":  {"last_login": datetime.now(timezone.utc)},
-         "$inc":  {"login_count": 1}},
+        {"$set": {"last_login": now}, "$inc": {"login_count": 1}},
     )
-
-    logger.info("Login OK: %s  ip=%s", user.get("email"), client_ip)
+    set_refresh_cookie(response, refresh_token)
+    logger.info("Login OK: %s ip=%s", user.get("email"), client_ip)
     return {
-        "access_token":  access_token,
-        "refresh_token": refresh_token,
-        "token_type":    "bearer",
-        "expires_in":    ACCESS_EXPIRE * 60,
-        "user": {
-            "id":       user_id,
-            "fullname": user["fullname"],
-            "email":    user["email"],
-        },
+        "access_token": access_token,
+        "token_type": "bearer",
+        "expires_in": ACCESS_EXPIRE * 60,
+        "user": {"id": user_id, "fullname": user["fullname"], "email": user["email"]},
     }
 
 
-# ── Refresh token ─────────────────────────────
 @app.post("/api/refresh", tags=["auth"])
-def refresh_access_token(payload: RefreshRequest, db=Depends(get_db)):
+def refresh_access_token(request: Request, response: Response, db=Depends(get_db)):
+    validate_csrf(request)
+    refresh_token = request.cookies.get(REFRESH_COOKIE_NAME)
+    if not refresh_token:
+        raise HTTPException(status_code=401, detail="Refresh session is missing")
     try:
-        data = decode_token(payload.refresh_token)
+        data = decode_token(refresh_token)
         if data.get("type") != "refresh":
             raise ValueError("Wrong token type")
         user_id = data["sub"]
     except (JWTError, ValueError, KeyError):
-        raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
+        clear_auth_cookies(response)
+        raise HTTPException(status_code=401, detail="Invalid or expired refresh session")
 
-    token_digest = hash_token(payload.refresh_token)
+    token_digest = hash_token(refresh_token)
     session = db[SESSIONS_COL].find_one({"token_hash": token_digest})
     if not session or session.get("user_id") != user_id:
+        clear_auth_cookies(response)
         raise HTTPException(status_code=401, detail="Session not found or revoked")
-
     user = db[USERS_COL].find_one({"_id": user_id})
-    if not user or not user.get("is_active", True):
+    if not user or not user.get("is_active", True) or data.get("ver", 0) != user.get("token_version", 0):
         db[SESSIONS_COL].delete_one({"token_hash": token_digest})
-        raise HTTPException(status_code=401, detail="Account is unavailable")
-    if data.get("ver", 0) != user.get("token_version", 0):
-        db[SESSIONS_COL].delete_one({"token_hash": token_digest})
-        raise HTTPException(status_code=401, detail="Session has been revoked")
+        clear_auth_cookies(response)
+        raise HTTPException(status_code=401, detail="Session is no longer valid")
 
-    # Atomically consume the old session; concurrent refresh attempts cannot both win.
     consumed = db[SESSIONS_COL].delete_one({"token_hash": token_digest})
     if consumed.deleted_count != 1:
-        raise HTTPException(status_code=401, detail="Refresh token has already been used")
-    new_access = create_token({"sub": user_id, "type": "access", "ver": user.get("token_version", 0)}, timedelta(minutes=ACCESS_EXPIRE))
-    new_refresh = create_token({"sub": user_id, "type": "refresh", "ver": user.get("token_version", 0)}, timedelta(days=REFRESH_EXPIRE))
+        clear_auth_cookies(response)
+        raise HTTPException(status_code=401, detail="Refresh session has already been used")
+    new_access = create_token(
+        {"sub": user_id, "type": "access", "ver": user.get("token_version", 0)},
+        timedelta(minutes=ACCESS_EXPIRE),
+    )
+    new_refresh = create_token(
+        {"sub": user_id, "type": "refresh", "ver": user.get("token_version", 0)},
+        timedelta(days=REFRESH_EXPIRE),
+    )
     now = datetime.now(timezone.utc)
     db[SESSIONS_COL].insert_one({
-        "user_id": user_id,
-        "token_hash": hash_token(new_refresh),
-        "created_at": now,
-        "expires_at": now + timedelta(days=REFRESH_EXPIRE),
+        "user_id": user_id, "token_hash": hash_token(new_refresh),
+        "created_at": now, "expires_at": now + timedelta(days=REFRESH_EXPIRE),
         "ip": session.get("ip"),
     })
-    return {"access_token": new_access, "refresh_token": new_refresh, "token_type": "bearer", "expires_in": ACCESS_EXPIRE * 60}
+    set_refresh_cookie(response, new_refresh)
+    return {"access_token": new_access, "token_type": "bearer", "expires_in": ACCESS_EXPIRE * 60}
 
-# ── Logout ────────────────────────────────────
+
 @app.post("/api/logout", tags=["auth"])
-def logout(
-    payload: RefreshRequest,
-    current_user=Depends(get_current_user),
-    db=Depends(get_db),
-):
-    db[SESSIONS_COL].delete_one({
-        "token_hash": hash_token(payload.refresh_token),
-        "user_id": str(current_user["_id"]),
-    })
+def logout(request: Request, response: Response, current_user=Depends(get_current_user), db=Depends(get_db)):
+    validate_csrf(request)
+    refresh_token = request.cookies.get(REFRESH_COOKIE_NAME)
+    if refresh_token:
+        db[SESSIONS_COL].delete_one({
+            "token_hash": hash_token(refresh_token),
+            "user_id": str(current_user["_id"]),
+        })
+    clear_auth_cookies(response)
     logger.info("User logged out: %s", current_user.get("email"))
     return {"message": "Logged out successfully"}
+
+
+@app.post("/api/password/forgot", tags=["auth"])
+def request_password_reset(payload: PasswordResetRequest, request: Request, db=Depends(get_db)):
+    client_ip = request.client.host
+    email = payload.email.lower().strip()
+    rate_check(f"password-reset-ip:{client_ip}")
+    rate_check(f"password-reset-email:{email}")
+    user = db[USERS_COL].find_one({"email": email, "is_verified": True, "is_active": True})
+    # Always return the same response to avoid account enumeration.
+    if user:
+        reset_token = secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
+        db["password_resets"].insert_one({
+            "user_id": str(user["_id"]),
+            "token_hash": hash_token(reset_token),
+            "created_at": now,
+            "expires_at": now + timedelta(minutes=PASSWORD_RESET_EXPIRE_MINUTES),
+        })
+        try:
+            send_password_reset_email(email, user.get("fullname", "there"), reset_token)
+        except Exception:
+            logger.exception("Password reset email delivery failed")
+    return {"message": "If an account exists for that email, a password reset link will be sent."}
+
+
+@app.post("/api/password/reset", tags=["auth"])
+def confirm_password_reset(payload: PasswordResetConfirm, request: Request, response: Response, db=Depends(get_db)):
+    rate_check(f"password-reset-confirm:{request.client.host}")
+    if len(payload.token) < 32 or len(payload.token) > 256:
+        raise HTTPException(status_code=400, detail="Invalid or expired reset link")
+    reset_doc = db["password_resets"].find_one_and_delete({"token_hash": hash_token(payload.token)})
+    if not reset_doc:
+        raise HTTPException(status_code=400, detail="Invalid or expired reset link")
+    expires_at = reset_doc["expires_at"]
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=400, detail="Invalid or expired reset link")
+    user_id = reset_doc["user_id"]
+    updated = db[USERS_COL].update_one(
+        {"_id": user_id, "is_active": True},
+        {"$set": {"password_hash": hash_password(payload.new_password), "updated_at": datetime.now(timezone.utc)},
+         "$inc": {"token_version": 1}},
+    )
+    if updated.modified_count != 1:
+        raise HTTPException(status_code=400, detail="Invalid or expired reset link")
+    db[SESSIONS_COL].delete_many({"user_id": user_id})
+    clear_auth_cookies(response)
+    return {"message": "Password reset successfully. Please sign in again."}
 
 
 # ── Get current user profile ──────────────────

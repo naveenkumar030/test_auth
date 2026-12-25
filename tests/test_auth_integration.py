@@ -269,9 +269,10 @@ def test_otp_attempts_are_capped_with_conditional_updates(auth_client):
         "email": "attempts@example.com",
         "password": "StrongPass1!",
     })
+    wrong_code = "000001" if captured["otp"] != "000001" else "000002"
     for _ in range(main.OTP_MAX_ATTEMPTS):
         response = client.post("/api/verify-otp", json={
-            "email": "attempts@example.com", "otp": "000000",
+            "email": "attempts@example.com", "otp": wrong_code,
         })
         assert response.status_code == 400
     user = db.users.find_one({"email": "attempts@example.com"})
@@ -280,3 +281,14 @@ def test_otp_attempts_are_capped_with_conditional_updates(auth_client):
         "email": "attempts@example.com", "otp": captured["otp"],
     })
     assert blocked.status_code == 400
+
+
+def test_frontend_uses_nonce_based_script_csp(auth_client):
+    client, _, _ = auth_client
+    response = client.get("/login.html")
+    assert response.status_code == 200
+    csp = response.headers["content-security-policy"]
+    match = main.re.search(r"script-src 'self' 'nonce-([^']+)'", csp)
+    assert match
+    assert f'<script nonce="{match.group(1)}">' in response.text
+    assert "script-src 'self' 'unsafe-inline'" not in csp

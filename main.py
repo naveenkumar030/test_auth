@@ -435,9 +435,13 @@ def rate_check(key: str):
     hits.append(now)
     # Bound memory growth from attacker-controlled rate-limit keys.
     if len(_rate_store) > 5000:
-        stale_keys = [k for k, values in _rate_store.items() if not values]
-        for stale_key in stale_keys[:2000]:
-            _rate_store.pop(stale_key, None)
+        cutoff = now - RATE_LIMIT_WINDOW
+        for stored_key in list(_rate_store.keys()):
+            active_hits = [t for t in _rate_store[stored_key] if t > cutoff]
+            if active_hits:
+                _rate_store[stored_key] = active_hits
+            else:
+                _rate_store.pop(stored_key, None)
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(bearer),
@@ -1490,7 +1494,10 @@ def logout(
     current_user=Depends(get_current_user),
     db=Depends(get_db),
 ):
-    db[SESSIONS_COL].delete_one({"token_hash": hash_token(payload.refresh_token)})
+    db[SESSIONS_COL].delete_one({
+        "token_hash": hash_token(payload.refresh_token),
+        "user_id": str(current_user["_id"]),
+    })
     logger.info("User logged out: %s", current_user.get("email"))
     return {"message": "Logged out successfully"}
 

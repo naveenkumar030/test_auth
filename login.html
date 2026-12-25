@@ -190,7 +190,7 @@
     document.querySelector('.mark').style.display = 'flex';
     document.querySelector('h1.title').style.display = 'block';
     document.querySelector('p.subtitle').style.display = 'block';
-    document.querySelector('.signup-line').style.display = 'block';
+    document.querySelector('p.signup-line.stagger').style.display = 'block';
     document.getElementById('dashboard').style.display = 'none';
   }
 
@@ -201,7 +201,7 @@
     document.querySelector('.mark').style.display = 'none';
     document.querySelector('h1.title').style.display = 'none';
     document.querySelector('p.subtitle').style.display = 'none';
-    document.querySelector('.signup-line').style.display = 'none';
+    document.querySelector('p.signup-line.stagger').style.display = 'none';
     document.getElementById('dashboard').style.display = 'block';
     document.getElementById('dbFullname').textContent = user.fullname;
     document.getElementById('dbEmail').textContent = user.email;
@@ -234,7 +234,7 @@
     e.preventDefault();
     document.getElementById('loginForm').style.display = 'none';
     document.getElementById('forgotPasswordLine').style.display = 'none';
-    document.querySelector('.signup-line').style.display = 'none';
+    document.querySelector('p.signup-line.stagger').style.display = 'none';
     document.querySelector('.mark').style.display = 'none';
     document.querySelector('h1.title').style.display = 'none';
     document.querySelector('p.subtitle').style.display = 'none';
@@ -270,7 +270,7 @@
   if (resetToken) {
     document.getElementById('loginForm').style.display = 'none';
     document.getElementById('forgotPasswordLine').style.display = 'none';
-    document.querySelector('.signup-line').style.display = 'none';
+    document.querySelector('p.signup-line.stagger').style.display = 'none';
     document.querySelector('.mark').style.display = 'none';
     document.querySelector('h1.title').style.display = 'none';
     document.querySelector('p.subtitle').style.display = 'none';

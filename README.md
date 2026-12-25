@@ -11,7 +11,11 @@ A FastAPI + MongoDB authentication starter with a responsive HTML/CSS/JavaScript
 - Refresh-token digests stored in MongoDB rather than raw tokens.
 - Refresh tokens are issued only as HttpOnly cookies; browser refresh/logout requests require a double-submit CSRF token.
 - Shared Redis-backed fixed-window rate limiting across workers and instances.
-- One-time, expiring password-reset links with session revocation.
+- One-time, expiring password-reset links carried in URL fragments, not query strings, with session revocation.
+- Generic registration and OTP responses reduce account enumeration; duplicate signups cannot overwrite pending accounts.
+- Atomic MongoDB OTP-attempt updates and Redis resend cooldowns reduce concurrent brute-force and email-abuse races.
+- Admin user responses use an explicit safe-field allowlist; API responses are non-cacheable and browser pages use nonce-based CSP/security headers.
+- User IP addresses are not retained in refresh-session documents.
 - Password change revokes existing sessions.
 - Login, registration, OTP and resend rate limits.
 - Protected profile and admin-only user-list endpoints.
@@ -74,6 +78,7 @@ The API expects MongoDB to be available by default. For isolated local experimen
 | Variable | Purpose |
 |---|---|
 | `MONGO_URI` | MongoDB connection string |
+| `MONGO_TLS` | Require TLS for MongoDB connections (true in production; false for local MongoDB only) |
 | `JWT_SECRET` | Long, random signing secret; keep private |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Access-token lifetime (default 15 minutes) |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | Refresh-session lifetime (default 7) |
@@ -116,11 +121,16 @@ Never commit your real `.env`, database credentials, signing keys or email app p
 - The readable CSRF cookie is scoped to the site root; refresh and logout require its matching `X-CSRF-Token` header and an allowed request origin. Keep the frontend and API on the same site.
 - Access tokens are short-lived and held in page memory by the bundled browser UI, not Web Storage.
 - Redis is mandatory at startup. Rate limits use an atomic Redis script and fail closed with HTTP 503 if Redis is unavailable; no per-process fallback is used.
-- Set `COOKIE_SECURE=true` and deploy behind HTTPS in production. The example sets it to false only for local HTTP development.
+- Set `COOKIE_SECURE=true` and deploy behind HTTPS in production. The example uses true; set it to false only for local HTTP development.
+- Set `MONGO_TLS=true` for production MongoDB connections; the local example explicitly disables TLS only for localhost.
+- Browser HTML pages use a per-response CSP nonce for inline scripts; avoid adding inline event handlers or weakening `script-src`.
+- Admin responses serialize only explicitly approved profile fields. OTP digests, password hashes, token versions and internal account flags are not returned.
+- Registration and OTP endpoints use generic responses, pending account details cannot be overwritten by re-registration, and OTP attempt counters are updated conditionally.
+- Password-reset and email-verification values are kept in URL fragments and removed from browser history after page load. API responses are marked `no-store` and referrer headers are disabled.
 - Configure `ALLOWED_ORIGINS` narrowly. Use HTTPS, least-privilege MongoDB credentials, network restrictions, and a managed secrets store.
 - Password reset requests always return the same message whether or not the email exists.
 - Login currently supports email addresses. Admin provisioning must be explicit and audited; never trust client-supplied admin status.
-- Previously committed secrets may remain in Git history. Rotate them immediately; deleting `.env` does not revoke old credentials or erase historical commits.
+- Previously committed secrets may remain in Git history. Rotate them immediately; deleting `.env` does not revoke old credentials or erase historical commits. A history rewrite is still required after rotation, including coordination with forks and all collaborators.
 
 ## Tests
 
@@ -140,3 +150,6 @@ pytest -q
 - [x] Use HttpOnly refresh cookies and CSRF protection for browser sessions.
 - [x] Add integration tests for registration, OTP, login, refresh, logout and password reset.
 - [ ] Configure an explicit, audited admin provisioning process.
+- [ ] Rotate every credential that was ever committed, then rewrite Git history to remove the old blobs.
+- [ ] Enable branch protection / required reviews on `main`.
+- [ ] Review live MongoDB, Gmail and deployment logs for suspicious use of previously exposed credentials.
